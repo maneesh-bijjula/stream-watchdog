@@ -6,11 +6,14 @@ use crate::engine::WatchdogEngine;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::TrySendError;
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::Duration;
+
+const MAX_SSE_CLIENTS: usize = 32;
+static ACTIVE_SSE_CLIENTS: AtomicUsize = AtomicUsize::new(0);
 
 const MAX_REQUEST_LINE_BYTES: usize = 8 * 1024;
 const MAX_HEADER_BYTES: usize = 32 * 1024;
@@ -78,6 +81,7 @@ pub fn serve(listener: TcpListener, engine: Arc<WatchdogEngine>, shutdown: Arc<A
     for _ in 0..workers {
         let rx_clone = Arc::clone(&rx);
         let eng_clone = Arc::clone(&engine);
+        let sh_clone = Arc::clone(&shutdown);
         handles.push(thread::spawn(move || loop {
             let stream = {
                 let guard = match rx_clone.lock() {
@@ -89,7 +93,7 @@ pub fn serve(listener: TcpListener, engine: Arc<WatchdogEngine>, shutdown: Arc<A
                     Err(_) => break,
                 }
             };
-            handle_connection(stream, &eng_clone);
+            handle_connection(stream, &eng_clone, &sh_clone);
         }));
     }
 
@@ -118,7 +122,7 @@ pub fn serve(listener: TcpListener, engine: Arc<WatchdogEngine>, shutdown: Arc<A
     }
 }
 
-fn handle_connection(stream: TcpStream, engine: &WatchdogEngine) {
+fn handle_connection(stream: TcpStream, engine: &Arc<WatchdogEngine>, shutdown: &Arc<AtomicBool>) {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
@@ -143,6 +147,27 @@ fn handle_connection(stream: TcpStream, engine: &WatchdogEngine) {
             }
         };
 
+        if req.method == "GET" && req.path == "/v1/events" {
+            engine.record_http_request(false);
+            if ACTIVE_SSE_CLIENTS.load(Ordering::Relaxed) >= MAX_SSE_CLIENTS {
+                let resp =
+                    HttpResponse::error(503, "Service Unavailable", "max SSE subscribers reached");
+                let _ = write_response(&mut writer, &resp, true);
+            } else {
+                // Spawn off the worker pool so long-lived SSE tabs cannot starve ingest requests.
+                if let Ok(mut sse_writer) = writer.try_clone() {
+                    let sse_eng = Arc::clone(engine);
+                    let sse_sh = Arc::clone(shutdown);
+                    ACTIVE_SSE_CLIENTS.fetch_add(1, Ordering::Relaxed);
+                    thread::spawn(move || {
+                        stream_sse(&mut sse_writer, &sse_eng, &sse_sh);
+                        ACTIVE_SSE_CLIENTS.fetch_sub(1, Ordering::Relaxed);
+                    });
+                }
+            }
+            break;
+        }
+
         let resp = if req.method == "OPTIONS" {
             HttpResponse {
                 status: 204,
@@ -157,6 +182,21 @@ fn handle_connection(stream: TcpStream, engine: &WatchdogEngine) {
 
         if write_response(&mut writer, &resp, close_after).is_err() || close_after {
             break;
+        }
+    }
+}
+
+fn stream_sse(writer: &mut TcpStream, engine: &WatchdogEngine, shutdown: &AtomicBool) {
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nAccess-Control-Allow-Origin: *\r\nX-Accel-Buffering: no\r\n\r\n";
+    if writer.write_all(head.as_bytes()).is_ok() {
+        let _ = writer.flush();
+        while !shutdown.load(Ordering::Acquire) {
+            let payload = crate::api::render_sse_snapshot(engine);
+            let frame = format!("event: telemetry\ndata: {payload}\n\n");
+            if writer.write_all(frame.as_bytes()).is_err() || writer.flush().is_err() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(1_000));
         }
     }
 }

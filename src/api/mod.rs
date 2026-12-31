@@ -4,19 +4,27 @@ use crate::core::json::{parse as parse_json, push_escaped_str, push_f64, JsonVal
 use crate::core::line::{parse_line, RawPoint};
 use crate::engine::{now_ms, BatchResult, WatchdogEngine};
 use crate::ingest::http::{HttpRequest, HttpResponse};
+use crate::replay::{inject_scenario_live, run_ab_replay, ReplayOutcome, SCENARIOS};
 use crate::watchdog::policy::{RuleMode, WatchdogRule};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
 
 pub fn route(req: &HttpRequest, engine: &WatchdogEngine) -> HttpResponse {
     let path = req.path.as_str();
     match (req.method.as_str(), path) {
         ("GET", "/") => {
+            if let Some(ref static_dir) = engine.config.static_dir {
+                if let Some(resp) = serve_static_asset(static_dir, "index.html") {
+                    return resp;
+                }
+            }
             let s = engine.stats();
             let mut out = String::from("{");
             let _ = write!(
                 out,
-                "\"service\":\"stream-watchdog\",\"version\":\"{}\",\"status\":\"ok\",\"active_series\":{},\"sealed_chunks\":{},\"drift\":{},\"endpoints\":[\"/healthz\",\"/readyz\",\"/v1/ingest/points\",\"/v1/ingest/line\",\"/v1/query/range\",\"/v1/series\",\"/v1/chunks\",\"/v1/chunks/{{id}}/xray\",\"/v1/watermarks\",\"/v1/windows\",\"/v1/revisions\",\"/v1/late-events\",\"/v1/watchdog/report\",\"/v1/watchdog/rules\",\"/v1/watchdog/shadow\",\"/v1/watchdog/recommendations/prometheus\",\"/v1/segments\",\"/v1/segments/flush\",\"/v1/accounting\",\"/v1/stats\",\"/metrics\"]",
+                "\"service\":\"stream-watchdog\",\"version\":\"{}\",\"status\":\"ok\",\"active_series\":{},\"sealed_chunks\":{},\"drift\":{},\"endpoints\":[\"/healthz\",\"/readyz\",\"/v1/events\",\"/v1/ingest/points\",\"/v1/ingest/line\",\"/v1/query/range\",\"/v1/series\",\"/v1/chunks\",\"/v1/chunks/{{id}}/xray\",\"/v1/watermarks\",\"/v1/windows\",\"/v1/revisions\",\"/v1/late-events\",\"/v1/watchdog/report\",\"/v1/watchdog/rules\",\"/v1/watchdog/shadow\",\"/v1/watchdog/recommendations/prometheus\",\"/v1/replay/scenarios\",\"/v1/replay/scenario\",\"/v1/replay/ab\",\"/v1/segments\",\"/v1/segments/flush\",\"/v1/accounting\",\"/v1/stats\",\"/metrics\"]",
                 s.version, s.active_series, s.compression.sealed_chunks, s.accounting.drift
             );
             out.push('}');
@@ -57,6 +65,9 @@ pub fn route(req: &HttpRequest, engine: &WatchdogEngine) -> HttpResponse {
         ),
         ("GET", "/v1/segments") => handle_list_segments(engine),
         ("POST", "/v1/segments/flush") => handle_flush_segment(engine),
+        ("GET", "/v1/replay/scenarios") => handle_list_scenarios(),
+        ("POST", "/v1/replay/scenario") => handle_inject_scenario(req, engine),
+        ("POST", "/v1/replay/ab") => handle_ab_replay(req),
         ("GET", "/v1/accounting") => handle_accounting(engine),
         ("GET", "/v1/stats") => handle_stats(engine),
         ("GET", "/metrics") => HttpResponse::text(
@@ -71,6 +82,20 @@ pub fn route(req: &HttpRequest, engine: &WatchdogEngine) -> HttpResponse {
                 Ok(id) => handle_chunk_xray(id, engine),
                 Err(_) => HttpResponse::error(400, "Bad Request", "invalid chunk id"),
             }
+        }
+        ("GET", p) if !p.starts_with("/v1/") && !p.starts_with("/metrics") => {
+            if let Some(ref static_dir) = engine.config.static_dir {
+                let rel = p.trim_start_matches('/');
+                if let Some(resp) = serve_static_asset(static_dir, rel) {
+                    return resp;
+                }
+                if !rel.contains('.') {
+                    if let Some(resp) = serve_static_asset(static_dir, "index.html") {
+                        return resp;
+                    }
+                }
+            }
+            HttpResponse::error(404, "Not Found", "route not found")
         }
         _ => HttpResponse::error(404, "Not Found", "route not found"),
     }
@@ -918,4 +943,180 @@ fn parse_limit(req: &HttpRequest, default: usize, max: usize) -> usize {
         .and_then(|v| v.parse::<usize>().ok())
         .map(|n| n.clamp(1, max))
         .unwrap_or(default)
+}
+
+pub fn render_sse_snapshot(engine: &WatchdogEngine) -> String {
+    let s = engine.stats();
+    let a = s.accounting;
+    let c = s.compression;
+    let w = s.watermarks;
+    format!(
+        "{{\"ts_ms\":{},\"active_series\":{},\"ingested\":{},\"accepted\":{},\"rolled_up\":{},\"side_output\":{},\"shed\":{},\"quarantined\":{},\"deduped\":{},\"drift\":{},\"gorilla_bps\":{:.4},\"chimp_bps\":{:.4},\"poison_quarantined\":{},\"idle_evicted\":{},\"revisions\":{},\"global_watermark_ms\":{}}}",
+        now_ms(),
+        s.active_series,
+        a.ingested,
+        a.accepted,
+        a.rolled_up,
+        a.side_output,
+        a.shed,
+        a.quarantined,
+        a.deduped,
+        a.drift,
+        c.bytes_per_sample,
+        c.chimp_bytes_per_sample,
+        w.poison_quarantined_count,
+        w.idle_evicted_count,
+        s.revisions_buffered,
+        w.global_watermark_ms
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "null".to_string())
+    )
+}
+
+fn handle_list_scenarios() -> HttpResponse {
+    let mut out = String::from("{\"scenarios\":[");
+    for (i, (id, desc)) in SCENARIOS.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"id\":");
+        push_escaped_str(&mut out, id);
+        out.push_str(",\"description\":");
+        push_escaped_str(&mut out, desc);
+        out.push('}');
+    }
+    out.push_str("]}");
+    HttpResponse::json(200, "OK", out)
+}
+
+fn handle_inject_scenario(req: &HttpRequest, engine: &WatchdogEngine) -> HttpResponse {
+    let text = match std::str::from_utf8(&req.body) {
+        Ok(s) => s,
+        Err(_) => return HttpResponse::error(400, "Bad Request", "invalid UTF-8"),
+    };
+    let val = match parse_json(text) {
+        Ok(v) => v,
+        Err(e) => return HttpResponse::error(400, "Bad Request", &format!("invalid JSON: {e}")),
+    };
+    let Some(scenario) = val
+        .as_object()
+        .and_then(|o| o.get("scenario"))
+        .and_then(JsonValue::as_str)
+    else {
+        return HttpResponse::error(400, "Bad Request", "missing 'scenario'");
+    };
+    match inject_scenario_live(engine, scenario) {
+        Ok(count) => HttpResponse::json(
+            200,
+            "OK",
+            format!("{{\"scenario\":\"{scenario}\",\"points_injected\":{count}}}"),
+        ),
+        Err(e) => HttpResponse::error(400, "Bad Request", &e),
+    }
+}
+
+fn handle_ab_replay(req: &HttpRequest) -> HttpResponse {
+    let text = match std::str::from_utf8(&req.body) {
+        Ok(s) => s,
+        Err(_) => return HttpResponse::error(400, "Bad Request", "invalid UTF-8"),
+    };
+    let val = match parse_json(text) {
+        Ok(v) => v,
+        Err(e) => return HttpResponse::error(400, "Bad Request", &format!("invalid JSON: {e}")),
+    };
+    let Some(obj) = val.as_object() else {
+        return HttpResponse::error(400, "Bad Request", "expected JSON object");
+    };
+    let scenario = obj
+        .get("scenario")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("ntp-poison-clock");
+    let policy_a = obj
+        .get("policy_a")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("naive_watermark");
+    let policy_b = obj
+        .get("policy_b")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("guarded_watermark");
+
+    match run_ab_replay(scenario, policy_a, policy_b) {
+        Ok(res) => {
+            let mut out = String::from("{\"scenario\":");
+            push_escaped_str(&mut out, &res.scenario);
+            let _ = write!(out, ",\"points_replayed\":{},\"a\":", res.points_replayed);
+            push_replay_outcome(&mut out, &res.a);
+            out.push_str(",\"b\":");
+            push_replay_outcome(&mut out, &res.b);
+            out.push('}');
+            HttpResponse::json(200, "OK", out)
+        }
+        Err(e) => HttpResponse::error(400, "Bad Request", &e),
+    }
+}
+
+fn push_replay_outcome(out: &mut String, r: &ReplayOutcome) {
+    out.push_str("{\"policy\":");
+    push_escaped_str(out, &r.policy);
+    let _ = write!(
+        out,
+        ",\"duration_ms\":{:.2},\"ingested\":{},\"accepted\":{},\"rolled_up\":{},\"side_output\":{},\"late_dropped\":{},\"shed\":{},\"quarantined\":{},\"deduped\":{},\"invalid\":{},\"drift\":{},\"active_series\":{},\"poison_quarantined\":{},\"idle_evicted\":{},\"revisions_emitted\":{},\"gorilla_bytes\":{},\"chimp_bytes\":{},\"codec_winner\":\"{}\",\"watermark_delta_from_now_ms\":{}}}",
+        r.duration_ms,
+        r.ingested,
+        r.accepted,
+        r.rolled_up,
+        r.side_output,
+        r.late_dropped,
+        r.shed,
+        r.quarantined,
+        r.deduped,
+        r.invalid,
+        r.drift,
+        r.active_series,
+        r.poison_quarantined,
+        r.idle_evicted,
+        r.revisions_emitted,
+        r.gorilla_bytes,
+        r.chimp_bytes,
+        r.codec_winner,
+        r.watermark_delta_from_now_ms
+    );
+}
+
+fn serve_static_asset(root: &str, rel_path: &str) -> Option<HttpResponse> {
+    let rel = Path::new(rel_path);
+    if rel.is_absolute()
+        || rel.components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
+    {
+        return None;
+    }
+    let root_canon = fs::canonicalize(root).ok()?;
+    let target: PathBuf = root_canon.join(rel);
+    let target_canon = fs::canonicalize(target).ok()?;
+    if !target_canon.starts_with(&root_canon) || !target_canon.is_file() {
+        return None;
+    }
+    let bytes = fs::read(&target_canon).ok()?;
+    let content_type = match target_canon.extension().and_then(|e| e.to_str()) {
+        Some("html") => "text/html; charset=utf-8",
+        Some("js") | Some("mjs") => "application/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("ico") => "image/x-icon",
+        Some("json") => "application/json; charset=utf-8",
+        Some("woff2") => "font/woff2",
+        _ => "application/octet-stream",
+    };
+    Some(HttpResponse {
+        status: 200,
+        reason: "OK",
+        content_type,
+        body: bytes,
+    })
 }

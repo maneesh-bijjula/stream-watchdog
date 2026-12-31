@@ -943,8 +943,8 @@ impl WatchdogEngine {
     }
 
     /// Generates one deterministic synthetic telemetry tick for live demo deployments.
-    pub fn emit_demo_tick(&self, tick: u64) {
-        let now = now_ms();
+    /// When `ts_override_ms` is passed, uses it to seed evenly spaced historical points.
+    pub fn emit_demo_tick_at(&self, tick: u64, now: i64) {
         let mut batch = Vec::with_capacity(14);
         let partitions = ["us-west-1a", "us-east-1b", "eu-central-1a"];
         for (idx, part) in partitions.iter().enumerate() {
@@ -954,9 +954,11 @@ impl WatchdogEngine {
             labels.insert("tenant".to_string(), "acme".to_string());
             labels.insert("tier".to_string(), "critical".to_string());
             labels.insert("partition".to_string(), (*part).to_string());
-            let phase = (tick as f64) * 0.25 + (idx as f64);
-            let latency = 18.0 + phase.sin() * 4.5 + ((tick % 7) as f64) * 0.125;
-            let skew = if tick % 5 == 0 && idx == 1 {
+            let phase = (tick as f64) * 0.37 + (idx as f64) * 1.1;
+            // High-precision floating-point latency so Chimp wins chunks head-to-head.
+            let latency =
+                18.0 + phase.sin() * 4.5 + (phase * 0.7).cos() * std::f64::consts::FRAC_1_SQRT_2;
+            let skew = if tick % 7 == 0 && idx == 1 {
                 -1_800
             } else {
                 -(idx as i64 * 120)
@@ -968,7 +970,8 @@ impl WatchdogEngine {
                 ts_ms: Some(now + skew),
                 partition: Some((*part).to_string()),
             });
-            let cpu = if tick % 6 == 0 { 42.5 } else { 42.0 };
+            // Steady gauge illustrating Gorilla's 1-bit XOR=0 dominance.
+            let cpu = if tick % 8 == 0 { 42.5 } else { 42.0 };
             batch.push(RawPoint {
                 metric: "k8s.pod.cpu_pct".to_string(),
                 labels,
@@ -977,7 +980,23 @@ impl WatchdogEngine {
                 partition: Some((*part).to_string()),
             });
         }
-        if tick % 12 == 0 {
+        // Late-within-grace arrival triggers revisioned `retract_and_emit` ledger entries.
+        if tick > 30 && tick % 18 == 0 {
+            let mut labels = BTreeMap::new();
+            labels.insert("region".to_string(), "us-east-1b".to_string());
+            labels.insert("service".to_string(), "checkout-api".to_string());
+            labels.insert("tenant".to_string(), "acme".to_string());
+            labels.insert("tier".to_string(), "critical".to_string());
+            labels.insert("partition".to_string(), "us-east-1b".to_string());
+            batch.push(RawPoint {
+                metric: "http.server.latency_ms".to_string(),
+                labels,
+                value: 31.425,
+                ts_ms: Some(now - self.config.allowed_lateness_ms - 1_500),
+                partition: Some("us-east-1b".to_string()),
+            });
+        }
+        if tick % 16 == 0 {
             let mut labels = BTreeMap::new();
             labels.insert("region".to_string(), "eu-central-1a".to_string());
             labels.insert("service".to_string(), "checkout-api".to_string());
@@ -991,12 +1010,16 @@ impl WatchdogEngine {
                 partition: Some("eu-central-1a".to_string()),
             });
         }
-        if tick % 10 == 0 {
+        if tick % 14 == 0 {
             if let Some(first) = batch.first().cloned() {
                 batch.push(first);
             }
         }
         self.ingest_batch(batch, now);
+    }
+
+    pub fn emit_demo_tick(&self, tick: u64) {
+        self.emit_demo_tick_at(tick, now_ms());
     }
 }
 

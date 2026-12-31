@@ -48,13 +48,26 @@ fn main() {
     }
 
     if demo_mode {
-        for tick in 0..270 {
-            engine.emit_demo_tick(tick);
+        // Seed evenly spaced historical ticks so Gorilla & Chimp seal rich 64-sample chunks
+        // with realistic retry counts and live revisioned window updates.
+        let seed_now = stream_watchdog::engine::now_ms();
+        for tick in 0..160u64 {
+            let ts = seed_now - ((160 - tick) as i64 * 1_000);
+            engine.emit_demo_tick_at(tick, ts);
         }
+        // Populate every console view immediately: cardinality attribution, noisy tenant,
+        // idle straggler, and finally poison future-clock (kept fresh so it glows amber!).
+        let _ = stream_watchdog::replay::inject_scenario_live(
+            &engine,
+            "combinatorial-cardinality-bomb",
+        );
+        let _ = stream_watchdog::replay::inject_scenario_live(&engine, "noisy-tenant-storm");
+        let _ = stream_watchdog::replay::inject_scenario_live(&engine, "straggler-partition");
+        let _ = stream_watchdog::replay::inject_scenario_live(&engine, "ntp-poison-clock");
         let demo_engine = Arc::clone(&engine);
         let demo_shutdown = Arc::clone(&shutdown);
         thread::spawn(move || {
-            let mut tick = 270u64;
+            let mut tick = 160u64;
             while !demo_shutdown.load(Ordering::Acquire) {
                 demo_engine.emit_demo_tick(tick);
                 tick += 1;
