@@ -1,16 +1,19 @@
 #![forbid(unsafe_code)]
-//! `watchdog-loadtest`: real concurrent HTTP/1.1 ingestion load generator with
-//! configurable out-of-order skew, duplicates, and conservation drift checks.
+//! `watchdog-loadtest`: real concurrent HTTP/1.1 and raw TCP load generator
+//! supporting steady, cardinality-bomb, and poison-clock workloads.
 
 use std::env;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 struct Opts {
+    proto: String,
+    mode: String,
     addr: String,
+    stats_addr: String,
     threads: usize,
     batches_per_thread: usize,
     batch_size: usize,
@@ -37,6 +40,8 @@ fn main() {
     let started = Instant::now();
     let mut handles = Vec::with_capacity(opts.threads);
     for tid in 0..opts.threads {
+        let proto = opts.proto.clone();
+        let mode = opts.mode.clone();
         let addr = opts.addr.clone();
         let lats = Arc::clone(&latencies);
         let errs = Arc::clone(&errors);
@@ -57,36 +62,69 @@ fn main() {
             }
 
             for b in 0..batches {
-                let mut body = String::with_capacity(bsize * 72);
-                let mut prev_sid = 0usize;
-                let mut prev_ts = now_base;
-                for j in 0..bsize {
-                    let seq = (b * bsize + j) as i64;
-                    let sid = (tid * 31 + b + j) % series_cnt;
-                    let is_ooo = (seq as usize * 37 + tid * 13) % 100 < ooo_pct;
-                    let is_dup = dup_pct > 0 && j > 0 && (seq as usize * 17) % 100 < dup_pct;
-                    let (eff_sid, ts) = if is_dup {
-                        (prev_sid, prev_ts)
-                    } else if is_ooo {
-                        (sid, now_base + seq * 10 - 12_000)
-                    } else {
-                        (sid, now_base + seq * 10)
-                    };
-                    let eff_part = eff_sid % 4;
-                    prev_sid = eff_sid;
-                    prev_ts = ts;
-                    let val = if j % 4 == 0 { 42.5 } else { 42.0 };
-                    body.push_str(&format!(
-                        "load.latency_ms,service=checkout,series=s{eff_sid},partition=p{eff_part} {val} {ts}\n"
-                    ));
-                }
-
-                let t0 = Instant::now();
-                if send_post_line(&mut stream, &addr, &body) {
-                    local_lats.push(t0.elapsed().as_micros() as u64);
+                if proto == "tcp" {
+                    let t0 = Instant::now();
+                    let mut batch_ok = true;
+                    for j in 0..bsize {
+                        let seq = (b * bsize + j) as i64;
+                        let line = build_line(tid, seq, bsize, j, series_cnt, ooo_pct, dup_pct, &mode, now_base);
+                        if !send_tcp_line(&mut stream, &addr, &line) {
+                            batch_ok = false;
+                            local_errs += 1;
+                            stream = TcpStream::connect(&addr).ok();
+                            break;
+                        }
+                    }
+                    if batch_ok {
+                        local_lats.push(t0.elapsed().as_micros() as u64);
+                    }
                 } else {
-                    local_errs += 1;
-                    stream = TcpStream::connect(&addr).ok();
+                    let mut body = String::with_capacity(bsize * 80);
+                    let mut prev_sid = 0usize;
+                    let mut prev_ts = now_base;
+                    for j in 0..bsize {
+                        let seq = (b * bsize + j) as i64;
+                        let sid = (tid * 31 + b + j) % series_cnt;
+                        let is_ooo = (seq as usize * 37 + tid * 13) % 100 < ooo_pct;
+                        let is_dup = dup_pct > 0 && j > 0 && (seq as usize * 17) % 100 < dup_pct;
+                        let (eff_sid, ts) = if is_dup {
+                            (prev_sid, prev_ts)
+                        } else if is_ooo {
+                            (sid, now_base + seq * 10 - 12_000)
+                        } else {
+                            (sid, now_base + seq * 10)
+                        };
+                        let eff_part = eff_sid % 4;
+                        prev_sid = eff_sid;
+                        prev_ts = ts;
+                        let val = if j % 4 == 0 { 42.5 } else { 42.0 };
+                        match mode.as_str() {
+                            "cardinality-bomb" => {
+                                body.push_str(&format!(
+                                    "bomb.latency_ms,tenant=noisy,tier=low,region=us-west,user_id=u{tid}_{seq},partition=p{eff_part} {val} {ts}\n"
+                                ));
+                            }
+                            "poison-clock" if eff_part == 3 => {
+                                let poison_ts = ts + 35_000;
+                                body.push_str(&format!(
+                                    "load.latency_ms,service=checkout,partition=p3 {val} {poison_ts}\n"
+                                ));
+                            }
+                            _ => {
+                                body.push_str(&format!(
+                                    "load.latency_ms,service=checkout,series=s{eff_sid},partition=p{eff_part} {val} {ts}\n"
+                                ));
+                            }
+                        }
+                    }
+
+                    let t0 = Instant::now();
+                    if send_post_line(&mut stream, &addr, &body) {
+                        local_lats.push(t0.elapsed().as_micros() as u64);
+                    } else {
+                        local_errs += 1;
+                        stream = TcpStream::connect(&addr).ok();
+                    }
                 }
             }
 
@@ -111,9 +149,11 @@ fn main() {
         lats[idx.min(lats.len() - 1)] as f64 / 1_000.0
     };
 
-    let stats_body = fetch_get(&opts.addr, "/v1/stats");
+    let stats_body = fetch_get(&opts.stats_addr, "/v1/stats");
     println!(
-        "loadtest: points={} batches={} errors={} elapsed={:.3}s throughput={:.0} pts/s batch_p50={:.2}ms batch_p95={:.2}ms batch_p99={:.2}ms max={:.2}ms",
+        "loadtest ({}/{}): points={} batches={} errors={} elapsed={:.3}s throughput={:.0} pts/s batch_p50={:.2}ms batch_p95={:.2}ms batch_p99={:.2}ms max={:.2}ms",
+        opts.proto,
+        opts.mode,
         total_points,
         opts.threads * opts.batches_per_thread,
         err_count,
@@ -125,6 +165,55 @@ fn main() {
         pct(1.0),
     );
     println!("stats: {stats_body}");
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_line(
+    tid: usize,
+    seq: i64,
+    _bsize: usize,
+    j: usize,
+    series_cnt: usize,
+    ooo_pct: usize,
+    dup_pct: usize,
+    mode: &str,
+    now_base: i64,
+) -> String {
+    let sid = (tid * 31 + seq as usize) % series_cnt;
+    let is_ooo = (seq as usize * 37 + tid * 13) % 100 < ooo_pct;
+    let _is_dup = dup_pct > 0 && j > 0 && (seq as usize * 17) % 100 < dup_pct;
+    let ts = if is_ooo {
+        now_base + seq * 10 - 12_000
+    } else {
+        now_base + seq * 10
+    };
+    let part = sid % 4;
+    let val = if j % 4 == 0 { 42.5 } else { 42.0 };
+    if mode == "cardinality-bomb" {
+        format!("bomb.latency_ms,tenant=noisy,tier=low,user_id=u{tid}_{seq},partition=p{part} {val} {ts}\n")
+    } else {
+        format!("load.latency_ms,service=checkout,series=s{sid},partition=p{part} {val} {ts}\n")
+    }
+}
+
+fn send_tcp_line(stream_opt: &mut Option<TcpStream>, addr: &str, line: &str) -> bool {
+    if stream_opt.is_none() {
+        *stream_opt = TcpStream::connect(addr).ok();
+    }
+    let Some(stream) = stream_opt.as_mut() else {
+        return false;
+    };
+    if stream.write_all(line.as_bytes()).is_err() {
+        return false;
+    }
+    let mut reader = BufReader::new(stream.try_clone().ok().unwrap());
+    let mut resp = String::new();
+    match reader.read_line(&mut resp) {
+        Ok(n) if n > 0 => {
+            resp.starts_with("ACK ") || resp.starts_with("SHED ") || resp.starts_with("THROTTLE ")
+        }
+        _ => false,
+    }
 }
 
 fn send_post_line(stream_opt: &mut Option<TcpStream>, addr: &str, body: &str) -> bool {
@@ -210,8 +299,13 @@ fn parse_opts() -> Opts {
             .map(|w| w[1].clone())
             .unwrap_or_else(|| default.to_string())
     };
+    let addr = get("--addr", "127.0.0.1:8080");
+    let stats_addr = get("--stats-addr", &addr);
     Opts {
-        addr: get("--addr", "127.0.0.1:8080"),
+        proto: get("--proto", "http"),
+        mode: get("--mode", "steady"),
+        addr,
+        stats_addr,
         threads: get("--threads", "4").parse().unwrap_or(4),
         batches_per_thread: get("--batches", "100").parse().unwrap_or(100),
         batch_size: get("--batch-size", "200").parse().unwrap_or(200),

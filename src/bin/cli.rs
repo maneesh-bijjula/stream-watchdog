@@ -1,10 +1,11 @@
 #![forbid(unsafe_code)]
-//! `watchdog-cli`: codec verification, compression benchmarks, and health probe.
+//! `watchdog-cli`: Gorilla vs Chimp verification, compression race benchmarks, and health probe.
 
 use std::env;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
+use stream_watchdog::gorilla::chimp::{decode_chimp, encode_chimp};
 use stream_watchdog::gorilla::codec::{
     decode_chunk, encode_chunk, encode_size_only, inspect_chunk_xray, Sample,
 };
@@ -51,22 +52,28 @@ fn run_verify_codec() {
             value: v,
         });
     }
-    let chunk = encode_chunk(&samples, None).expect("encode failed");
-    let decoded = decode_chunk(&chunk).expect("decode failed");
-    for (a, b) in samples.iter().zip(decoded.iter()) {
-        assert_eq!(a.ts_ms, b.ts_ms, "ts mismatch");
-        assert_eq!(a.value.to_bits(), b.value.to_bits(), "bit mismatch");
+    let chunk = encode_chunk(&samples, None).expect("gorilla encode failed");
+    let decoded = decode_chunk(&chunk).expect("gorilla decode failed");
+    let chimp = encode_chimp(&samples).expect("chimp encode failed");
+    let chimp_dec = decode_chimp(&chimp).expect("chimp decode failed");
+    for ((a, b), c) in samples.iter().zip(decoded.iter()).zip(chimp_dec.iter()) {
+        assert_eq!(a.ts_ms, b.ts_ms, "gorilla ts mismatch");
+        assert_eq!(a.value.to_bits(), b.value.to_bits(), "gorilla bit mismatch");
+        assert_eq!(a.ts_ms, c.ts_ms, "chimp ts mismatch");
+        assert_eq!(a.value.to_bits(), c.value.to_bits(), "chimp bit mismatch");
     }
     let xray = inspect_chunk_xray(&chunk).expect("xray failed");
     assert!(xray.round_trip_exact, "round trip not exact");
     assert_eq!(xray.max_ulp_diff, 0, "non-zero ULP diff");
     println!(
-        "OK verify-codec: samples={} compressed={}B raw={}B bytes/sample={:.3} ratio={:.2}x crc32c={:08x} ulp_diff=0",
+        "OK verify-codec: samples={} gorilla={}B ({:.3} B/s) chimp={}B ({:.3} B/s) winner={} raw={}B crc32c={:08x} ulp_diff=0",
         chunk.sample_count,
         chunk.compressed_bytes(),
-        chunk.raw_bytes,
         chunk.bytes_per_sample(),
-        chunk.ratio_vs_raw(),
+        chimp.payload.len(),
+        chimp.payload.len() as f64 / samples.len() as f64,
+        chunk.codec_winner(),
+        chunk.raw_bytes,
         chunk.crc32c
     );
 }
@@ -95,27 +102,38 @@ fn run_bench_codec() {
 
     for (name, data) in [
         ("steady_gauge", &steady),
-        ("noisy_jitter", &noisy),
         ("interleaved_ooo", &ooo),
+        ("noisy_jitter", &noisy),
     ] {
         let t0 = Instant::now();
-        let chunk = encode_chunk(data, Some(encode_size_only(data))).expect("encode failed");
-        let enc_ms = t0.elapsed().as_secs_f64() * 1_000.0;
+        let chunk = encode_chunk(data, Some(encode_size_only(data))).expect("gorilla encode");
+        let g_enc_ms = t0.elapsed().as_secs_f64() * 1_000.0;
         let t1 = Instant::now();
-        let dec = decode_chunk(&chunk).expect("decode failed");
-        let dec_ms = t1.elapsed().as_secs_f64() * 1_000.0;
+        let dec = decode_chunk(&chunk).expect("gorilla decode");
+        let g_dec_ms = t1.elapsed().as_secs_f64() * 1_000.0;
         assert_eq!(dec.len(), data.len());
+
+        let t2 = Instant::now();
+        let chimp = encode_chimp(data).expect("chimp encode");
+        let c_enc_ms = t2.elapsed().as_secs_f64() * 1_000.0;
+        let t3 = Instant::now();
+        let c_dec = decode_chimp(&chimp).expect("chimp decode");
+        let c_dec_ms = t3.elapsed().as_secs_f64() * 1_000.0;
+        assert_eq!(c_dec.len(), data.len());
+
         println!(
-            "{name}: n={n} raw={}B delta_only={}B gorilla={}B bytes/sample={:.3} ratio={:.2}x enc={:.2}ms ({:.2}M/s) dec={:.2}ms ({:.2}M/s)",
+            "{name}: n={n} raw={}B delta={}B gorilla={}B ({:.3}B/s, enc={:.2}ms, dec={:.2}ms) chimp={}B ({:.3}B/s, enc={:.2}ms, dec={:.2}ms) winner={}",
             chunk.raw_bytes,
             chunk.delta_only_bytes,
             chunk.compressed_bytes(),
             chunk.bytes_per_sample(),
-            chunk.ratio_vs_raw(),
-            enc_ms,
-            (n as f64) / (enc_ms * 1_000.0),
-            dec_ms,
-            (n as f64) / (dec_ms * 1_000.0),
+            g_enc_ms,
+            g_dec_ms,
+            chimp.payload.len(),
+            chimp.payload.len() as f64 / n as f64,
+            c_enc_ms,
+            c_dec_ms,
+            chunk.codec_winner(),
         );
     }
 }

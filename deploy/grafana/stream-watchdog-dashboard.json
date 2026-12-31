@@ -1,0 +1,78 @@
+{
+  "annotations": { "list": [] },
+  "editable": true,
+  "graphTooltip": 1,
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Accounting Drift (Expected 0)",
+      "gridPos": { "x": 0, "y": 0, "w": 6, "h": 4 },
+      "targets": [{ "expr": "watchdog_accounting_drift", "legendFormat": "drift" }],
+      "fieldConfig": { "defaults": { "color": { "mode": "thresholds" }, "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "red", "value": 1 }] } } }
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Active Series",
+      "gridPos": { "x": 6, "y": 0, "w": 6, "h": 4 },
+      "targets": [{ "expr": "watchdog_active_series", "legendFormat": "active_series" }]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Poison-Clock Quarantined",
+      "gridPos": { "x": 12, "y": 0, "w": 6, "h": 4 },
+      "targets": [{ "expr": "watchdog_poison_clock_quarantined", "legendFormat": "poison" }]
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Gorilla vs Chimp (B/sample)",
+      "gridPos": { "x": 18, "y": 0, "w": 6, "h": 4 },
+      "targets": [
+        { "expr": "watchdog_gorilla_bytes_per_sample", "legendFormat": "gorilla" },
+        { "expr": "watchdog_chimp_bytes_per_sample", "legendFormat": "chimp" }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Sample Outcomes Rate (Conservation Breakdown)",
+      "gridPos": { "x": 0, "y": 4, "w": 12, "h": 8 },
+      "targets": [{ "expr": "sum by (outcome) (rate(watchdog_samples_total[1m]))", "legendFormat": "{{outcome}}" }]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Compression Bytes/Sample (Gorilla vs Chimp)",
+      "gridPos": { "x": 12, "y": 4, "w": 12, "h": 8 },
+      "targets": [
+        { "expr": "watchdog_gorilla_bytes_per_sample", "legendFormat": "Gorilla B/sample" },
+        { "expr": "watchdog_chimp_bytes_per_sample", "legendFormat": "Chimp B/sample" }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Watchdog Memory Circuit Breaker",
+      "gridPos": { "x": 0, "y": 12, "w": 12, "h": 7 },
+      "targets": [{ "expr": "watchdog_estimated_memory_bytes", "legendFormat": "estimated_bytes" }]
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "WAL & Storage Integrity Events",
+      "gridPos": { "x": 12, "y": 12, "w": 12, "h": 7 },
+      "targets": [
+        { "expr": "watchdog_wal_corrupt_frames_total", "legendFormat": "corrupt_frames" },
+        { "expr": "watchdog_wal_truncated_tail_bytes", "legendFormat": "truncated_tail_bytes" }
+      ]
+    }
+  ],
+  "schemaVersion": 39,
+  "tags": ["stream-watchdog", "telemetry", "gorilla", "watermark"],
+  "time": { "from": "now-15m", "to": "now" },
+  "title": "stream-watchdog Control Plane",
+  "uid": "stream-watchdog-v2"
+}

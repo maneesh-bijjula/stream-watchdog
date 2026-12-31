@@ -8,6 +8,7 @@ use std::time::Duration;
 use stream_watchdog::core::config::Config;
 use stream_watchdog::engine::WatchdogEngine;
 use stream_watchdog::ingest::http::serve;
+use stream_watchdog::ingest::tcp::serve_tcp;
 
 fn main() {
     let cfg = match Config::from_env() {
@@ -19,19 +20,34 @@ fn main() {
     };
 
     let addr = cfg.http_addr.clone();
+    let tcp_addr = cfg.tcp_addr.clone();
     let demo_mode = cfg.demo_mode;
     let engine = WatchdogEngine::new(cfg);
     let listener = match TcpListener::bind(&addr) {
         Ok(l) => l,
         Err(e) => {
-            eprintln!("failed to bind {addr}: {e}");
+            eprintln!("failed to bind HTTP {addr}: {e}");
             std::process::exit(1);
         }
     };
     let shutdown = Arc::new(AtomicBool::new(false));
 
+    if let Some(taddr) = tcp_addr {
+        match TcpListener::bind(&taddr) {
+            Ok(tl) => {
+                let tcp_eng = Arc::clone(&engine);
+                let tcp_sh = Arc::clone(&shutdown);
+                thread::spawn(move || serve_tcp(tl, tcp_eng, tcp_sh));
+                eprintln!("stream-watchdog raw TCP listener on tcp://{taddr}");
+            }
+            Err(e) => {
+                eprintln!("failed to bind TCP {taddr}: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+
     if demo_mode {
-        // Seed initial chunks synchronously so fresh deployments immediately expose data.
         for tick in 0..270 {
             engine.emit_demo_tick(tick);
         }
