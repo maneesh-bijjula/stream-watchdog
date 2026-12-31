@@ -1,0 +1,55 @@
+#![forbid(unsafe_code)]
+
+use std::net::TcpListener;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+use stream_watchdog::core::config::Config;
+use stream_watchdog::engine::WatchdogEngine;
+use stream_watchdog::ingest::http::serve;
+
+fn main() {
+    let cfg = match Config::from_env() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("config error: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    let addr = cfg.http_addr.clone();
+    let demo_mode = cfg.demo_mode;
+    let engine = WatchdogEngine::new(cfg);
+    let listener = match TcpListener::bind(&addr) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("failed to bind {addr}: {e}");
+            std::process::exit(1);
+        }
+    };
+    let shutdown = Arc::new(AtomicBool::new(false));
+
+    if demo_mode {
+        // Seed initial chunks synchronously so fresh deployments immediately expose data.
+        for tick in 0..270 {
+            engine.emit_demo_tick(tick);
+        }
+        let demo_engine = Arc::clone(&engine);
+        let demo_shutdown = Arc::clone(&shutdown);
+        thread::spawn(move || {
+            let mut tick = 270u64;
+            while !demo_shutdown.load(Ordering::Acquire) {
+                demo_engine.emit_demo_tick(tick);
+                tick += 1;
+                thread::sleep(Duration::from_millis(1_000));
+            }
+        });
+    }
+
+    eprintln!(
+        "stream-watchdog v{} listening on http://{addr} (demo_mode={demo_mode})",
+        env!("CARGO_PKG_VERSION")
+    );
+    serve(listener, engine, shutdown);
+}

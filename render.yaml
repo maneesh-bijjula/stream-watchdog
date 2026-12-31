@@ -1,0 +1,22 @@
+services:
+  - type: web
+    name: stream-watchdog
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /healthz
+    envVars:
+      - key: WATCHDOG_HTTP_ADDR
+        value: 0.0.0.0:8080
+      - key: WATCHDOG_DEMO_MODE
+        value: "true"
+      - key: WATCHDOG_ALLOWED_LATENESS_MS
+        value: "2500"
+      - key: WATCHDOG_WINDOW_MS
+        value: "10000"
+      - key: WATCHDOG_GRACE_MS
+        value: "5000"
+      - key: WATCHDOG_LATE_POLICY
+        value: side_output
+      - key: WATCHDOG_MAX_SERIES
+        value: "20000"
