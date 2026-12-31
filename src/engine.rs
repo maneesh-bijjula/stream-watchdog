@@ -1,5 +1,8 @@
 //! Core thread-safe `WatchdogEngine` coordinating ingestion, validation,
-//! deduplication, watermarks, tumbling windows, Gorilla chunks, and accounting.
+//! marginal cardinality watchdog, deduplication, poison-clock-guarded
+//! watermarks, sliding/tumbling windows with DDSketch & revisions,
+//! Gorilla vs Chimp chunk racing, WAL + immutable segment persistence,
+//! and conservation-of-samples accounting.
 
 use crate::core::accounting::{Accounting, AccountingSnapshot, Outcome};
 use crate::core::config::{Config, LatePolicy};
@@ -7,10 +10,18 @@ use crate::core::hash::{canonicalize_series, hash_bytes};
 use crate::core::line::RawPoint;
 use crate::gorilla::codec::{decode_chunk, inspect_chunk_xray, BitHistogram, ChunkXray, Sample};
 use crate::gorilla::series_buffer::{SealedChunkRecord, SeriesBuffer};
+use crate::storage::segment::{write_segment, SegmentManifest};
+use crate::storage::wal::Wal;
+use crate::watchdog::policy::{
+    CardinalityWatchdog, GuardAction, WatchdogConfig, WatchdogReport, WatchdogRule,
+};
 use crate::watermark::dedup::DedupRing;
 use crate::watermark::tracker::{ArrivalClass, WatermarkSnapshot, WatermarkTracker};
-use crate::watermark::window::{LateEventInput, LateEventRecord, WindowBucket, WindowEngine};
+use crate::watermark::window::{
+    LateEventInput, LateEventRecord, RevisionRecord, SampleWindowInput, WindowBucket, WindowEngine,
+};
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -26,9 +37,11 @@ pub fn now_ms() -> i64 {
 #[derive(Debug, Clone, Default)]
 pub struct BatchResult {
     pub accepted: u64,
+    pub rolled_up: u64,
     pub deduped: u64,
     pub side_output: u64,
     pub late_dropped: u64,
+    pub shed: u64,
     pub quarantined: u64,
     pub invalid: u64,
     pub errors: Vec<String>,
@@ -64,13 +77,28 @@ pub struct CompressionStats {
     pub sealed_chunks: usize,
     pub sealed_samples: u64,
     pub compressed_bytes: u64,
+    pub chimp_bytes: u64,
     pub raw_bytes: u64,
     pub delta_only_bytes: u64,
     pub unsorted_gorilla_bytes: u64,
     pub bytes_per_sample: f64,
+    pub chimp_bytes_per_sample: f64,
     pub ratio_vs_raw: f64,
     pub ooo_penalty_ratio: f64,
+    pub gorilla_wins: u64,
+    pub chimp_wins: u64,
+    pub codec_ties: u64,
     pub histogram: BitHistogram,
+}
+
+#[derive(Debug, Clone)]
+pub struct StorageStats {
+    pub persistence_enabled: bool,
+    pub segments_written: u64,
+    pub wal_recovered_records: usize,
+    pub wal_corrupt_frames: u64,
+    pub wal_truncated_tail_bytes: u64,
+    pub recent_segments: Vec<SegmentManifest>,
 }
 
 #[derive(Debug, Clone)]
@@ -81,10 +109,12 @@ pub struct EngineStats {
     pub max_series: usize,
     pub active_windows: usize,
     pub side_output_buffered: usize,
+    pub revisions_buffered: usize,
     pub late_policy: &'static str,
     pub accounting: AccountingSnapshot,
     pub compression: CompressionStats,
     pub watermarks: WatermarkSnapshot,
+    pub storage: StorageStats,
     pub http_requests_total: u64,
     pub http_errors_total: u64,
 }
@@ -94,15 +124,25 @@ struct EngineState {
     key_to_id: HashMap<String, u64>,
     sealed_chunks: VecDeque<SealedChunkRecord>,
     chunks_by_id: HashMap<u64, SealedChunkRecord>,
+    pending_segment: Vec<SealedChunkRecord>,
     next_chunk_id: u64,
+    next_segment_id: u64,
+    segments: Vec<SegmentManifest>,
+    wal: Option<Wal>,
+    wal_recovered_records: usize,
     dedup: DedupRing,
     watermarks: WatermarkTracker,
     windows: WindowEngine,
+    watchdog: CardinalityWatchdog,
     sealed_samples_total: u64,
     compressed_bytes_total: u64,
+    chimp_bytes_total: u64,
     raw_bytes_total: u64,
     delta_only_bytes_total: u64,
     unsorted_gorilla_bytes_total: u64,
+    gorilla_wins: u64,
+    chimp_wins: u64,
+    codec_ties: u64,
     histogram_total: BitHistogram,
 }
 
@@ -123,13 +163,47 @@ impl WatchdogEngine {
             config.allowed_lateness_ms,
             config.grace_ms,
             config.future_skew_ms,
+            config.poison_clock_threshold_ms,
+            config.idle_source_after_ms,
         );
         let windows = WindowEngine::new(
             config.window_ms,
+            config.slide_ms,
             config.grace_ms,
             config.max_series.saturating_mul(4).clamp(1_024, 64_000),
             config.side_output_cap,
         );
+        let watchdog = CardinalityWatchdog::new(WatchdogConfig {
+            metric_series_budget: config.metric_series_budget,
+            tenant_series_budget: config.tenant_series_budget,
+            max_memory_bytes: config.max_memory_bytes,
+            auto_enforce_rollup: config.auto_enforce_rollup,
+            ..WatchdogConfig::default()
+        });
+
+        let (wal, wal_recovered_records) = if let Some(ref dir) = config.data_dir {
+            let wal_path = PathBuf::from(dir).join("wal").join("active.wal");
+            match Wal::open_and_recover(&wal_path, config.wal_fsync) {
+                Ok((w, recs, stats)) => {
+                    if stats.corrupt_frames > 0 || stats.truncated_tail_bytes > 0 {
+                        eprintln!(
+                            "WAL recovery: recovered={} corrupt_frames={} truncated_tail={}B",
+                            stats.recovered_records,
+                            stats.corrupt_frames,
+                            stats.truncated_tail_bytes
+                        );
+                    }
+                    (Some(w), recs.len())
+                }
+                Err(e) => {
+                    eprintln!("WAL open warning: {e}");
+                    (None, 0)
+                }
+            }
+        } else {
+            (None, 0)
+        };
+
         Arc::new(Self {
             config,
             started_at_ms: now_ms(),
@@ -139,15 +213,25 @@ impl WatchdogEngine {
                 key_to_id: HashMap::new(),
                 sealed_chunks: VecDeque::new(),
                 chunks_by_id: HashMap::new(),
+                pending_segment: Vec::new(),
                 next_chunk_id: 1,
+                next_segment_id: 1,
+                segments: Vec::new(),
+                wal,
+                wal_recovered_records,
                 dedup,
                 watermarks,
                 windows,
+                watchdog,
                 sealed_samples_total: 0,
                 compressed_bytes_total: 0,
+                chimp_bytes_total: 0,
                 raw_bytes_total: 0,
                 delta_only_bytes_total: 0,
                 unsorted_gorilla_bytes_total: 0,
+                gorilla_wins: 0,
+                chimp_wins: 0,
+                codec_ties: 0,
                 histogram_total: BitHistogram::default(),
             }),
             http_requests_total: AtomicU64::new(0),
@@ -181,7 +265,7 @@ impl WatchdogEngine {
                 push_capped_err(&mut res.errors, "non-finite value rejected".to_string());
                 continue;
             }
-            let canon = match canonicalize_series(&pt.metric, &pt.labels) {
+            let mut canon = match canonicalize_series(&pt.metric, &pt.labels) {
                 Ok(c) => c,
                 Err(e) => {
                     res.invalid += 1;
@@ -195,23 +279,56 @@ impl WatchdogEngine {
                 .partition
                 .as_deref()
                 .or_else(|| canon.labels.get("partition").map(String::as_str))
-                .unwrap_or("default");
+                .unwrap_or("default")
+                .to_string();
 
-            // Check duplicate/retry suppression prior to watermark/storage mutation.
+            // Retry/duplicate suppression on original series identity before mutating state.
             if st.dedup.check_and_insert(canon.id, event_ts_ms) {
                 res.deduped += 1;
                 self.accounting.record(Outcome::Deduped);
                 continue;
             }
 
-            // Enforce max active series guard (quarantine new series creation when full).
+            // Update rough memory estimate for the watchdog circuit breaker.
+            let est_bytes = st.compressed_bytes_total as usize
+                + st.series.len().saturating_mul(256)
+                + st.sealed_chunks.len().saturating_mul(128);
+            st.watchdog.update_memory_estimate(est_bytes);
+
+            let already_active = st.series.contains_key(&canon.id);
+            let action =
+                st.watchdog
+                    .evaluate(&canon.metric, canon.id, &canon.labels, already_active);
+
+            let mut was_rolled_up = false;
+            match action {
+                GuardAction::Allow { .. } => {}
+                GuardAction::Rollup { rolled_labels, .. } => {
+                    if let Ok(rebuilt) = canonicalize_series(&canon.metric, &rolled_labels) {
+                        canon = rebuilt;
+                        was_rolled_up = true;
+                    }
+                }
+                GuardAction::Shed { .. } => {
+                    res.shed += 1;
+                    self.accounting.record(Outcome::Shed);
+                    continue;
+                }
+                GuardAction::Quarantine { .. } => {
+                    res.quarantined += 1;
+                    self.accounting.record(Outcome::Quarantined);
+                    continue;
+                }
+            }
+
+            // Global hard active-series ceiling as final defense.
             if !st.series.contains_key(&canon.id) && st.series.len() >= self.config.max_series {
                 res.quarantined += 1;
                 self.accounting.record(Outcome::Quarantined);
                 continue;
             }
 
-            let arrival = st.watermarks.observe(partition, event_ts_ms, ingest_ts_ms);
+            let arrival = st.watermarks.observe(&partition, event_ts_ms, ingest_ts_ms);
             if let Some(global_wm) = st.watermarks.global_watermark() {
                 st.windows.advance_watermark(global_wm);
             }
@@ -232,10 +349,10 @@ impl WatchdogEngine {
                     lateness_ms,
                     watermark_ms,
                 } => match self.config.late_policy {
-                    LatePolicy::SideOutput => {
+                    LatePolicy::SideOutput | LatePolicy::RetractAndEmit => {
                         st.windows.record_side_output(LateEventInput {
                             series_key: canon.key,
-                            partition: partition.to_string(),
+                            partition,
                             event_ts_ms,
                             ingest_ts_ms,
                             watermark_at_arrival_ms: watermark_ms,
@@ -252,13 +369,44 @@ impl WatchdogEngine {
                     }
                 },
                 ArrivalClass::OnTime | ArrivalClass::LateWithinGrace { .. } => {
-                    let is_late = matches!(arrival, ArrivalClass::LateWithinGrace { .. });
+                    let (is_late, lateness_ms, wm_at_arr) = match arrival {
+                        ArrivalClass::LateWithinGrace {
+                            lateness_ms,
+                            watermark_ms,
+                        } => (true, lateness_ms, watermark_ms),
+                        _ => (
+                            false,
+                            0,
+                            st.watermarks.global_watermark().unwrap_or(event_ts_ms),
+                        ),
+                    };
+
+                    if is_late && self.config.late_policy == LatePolicy::DropAndCount {
+                        res.late_dropped += 1;
+                        self.accounting.record(Outcome::LateDropped);
+                        continue;
+                    }
+
+                    // Persist valid sample to WAL before mutating memory if persistence enabled.
+                    if let Some(ref mut wal) = st.wal {
+                        let rec_line = format!("{} {} {}\n", canon.key, pt.value, event_ts_ms);
+                        let _ = wal.append(1, rec_line.as_bytes());
+                    }
+
                     let series_id = canon.id;
                     let series_key = canon.key.clone();
                     let metric = canon.metric.clone();
 
-                    st.windows
-                        .add_sample(series_id, &series_key, event_ts_ms, pt.value, is_late);
+                    st.windows.add_sample(SampleWindowInput {
+                        series_id,
+                        series_key: &series_key,
+                        ts_ms: event_ts_ms,
+                        value: pt.value,
+                        is_late,
+                        partition: &partition,
+                        lateness_ms,
+                        watermark_at_arrival_ms: wm_at_arr,
+                    });
                     st.key_to_id.entry(series_key.clone()).or_insert(series_id);
 
                     let maybe_sealed = {
@@ -283,12 +431,22 @@ impl WatchdogEngine {
                     match maybe_sealed {
                         Ok(Some(chunk)) => {
                             self.store_sealed_chunk(&mut st, series_id, series_key, metric, chunk);
-                            res.accepted += 1;
-                            self.accounting.record(Outcome::Accepted);
+                            if was_rolled_up {
+                                res.rolled_up += 1;
+                                self.accounting.record(Outcome::RolledUp);
+                            } else {
+                                res.accepted += 1;
+                                self.accounting.record(Outcome::Accepted);
+                            }
                         }
                         Ok(None) => {
-                            res.accepted += 1;
-                            self.accounting.record(Outcome::Accepted);
+                            if was_rolled_up {
+                                res.rolled_up += 1;
+                                self.accounting.record(Outcome::RolledUp);
+                            } else {
+                                res.accepted += 1;
+                                self.accounting.record(Outcome::Accepted);
+                            }
                         }
                         Err(e) => {
                             res.invalid += 1;
@@ -306,7 +464,6 @@ impl WatchdogEngine {
         self.accounting.record(Outcome::Invalid);
     }
 
-    /// Forces sealing of all non-empty hot-head buffers (useful for tests/shutdown/inspection).
     pub fn flush_all(&self) -> usize {
         let mut st = self
             .state
@@ -334,7 +491,32 @@ impl WatchdogEngine {
                 flushed += 1;
             }
         }
+        if let Some(ref mut wal) = st.wal {
+            let _ = wal.sync();
+        }
         flushed
+    }
+
+    /// Seals pending hot-heads and writes an immutable segment directory if `data_dir` is set.
+    pub fn flush_segment(&self) -> Result<Option<SegmentManifest>, String> {
+        self.flush_all();
+        let Some(ref data_dir) = self.config.data_dir else {
+            return Ok(None);
+        };
+        let mut st = self
+            .state
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if st.pending_segment.is_empty() {
+            return Ok(None);
+        }
+        let seg_id = st.next_segment_id;
+        st.next_segment_id += 1;
+        let seg_root = PathBuf::from(data_dir).join("segments");
+        let records = std::mem::take(&mut st.pending_segment);
+        let (_, manifest) = write_segment(&seg_root, seg_id, &records)?;
+        st.segments.push(manifest.clone());
+        Ok(Some(manifest))
     }
 
     fn store_sealed_chunk(
@@ -350,9 +532,15 @@ impl WatchdogEngine {
 
         st.sealed_samples_total += u64::from(chunk.sample_count);
         st.compressed_bytes_total += chunk.compressed_bytes() as u64;
+        st.chimp_bytes_total += chunk.chimp_bytes as u64;
         st.raw_bytes_total += chunk.raw_bytes as u64;
         st.delta_only_bytes_total += chunk.delta_only_bytes as u64;
         st.unsorted_gorilla_bytes_total += chunk.unsorted_gorilla_bytes as u64;
+        match chunk.codec_winner() {
+            "gorilla" => st.gorilla_wins += 1,
+            "chimp" => st.chimp_wins += 1,
+            _ => st.codec_ties += 1,
+        }
         add_histogram(&mut st.histogram_total, &chunk.histogram);
 
         let rec = SealedChunkRecord {
@@ -362,6 +550,9 @@ impl WatchdogEngine {
             metric,
             chunk,
         };
+        if self.config.data_dir.is_some() {
+            st.pending_segment.push(rec.clone());
+        }
         if st.sealed_chunks.len() >= self.config.max_chunks_retained {
             if let Some(old) = st.sealed_chunks.pop_front() {
                 st.chunks_by_id.remove(&old.chunk_id);
@@ -440,6 +631,38 @@ impl WatchdogEngine {
         })
     }
 
+    pub fn set_watchdog_rule(&self, rule: WatchdogRule) {
+        self.state
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .watchdog
+            .set_rule(rule);
+    }
+
+    pub fn set_shadow_dry_run(&self, enabled: bool) {
+        self.state
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .watchdog
+            .set_shadow_dry_run(enabled);
+    }
+
+    pub fn watchdog_report(&self) -> WatchdogReport {
+        self.state
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .watchdog
+            .report()
+    }
+
+    pub fn prometheus_relabel_yaml(&self) -> String {
+        self.state
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .watchdog
+            .export_prometheus_relabel_yaml()
+    }
+
     pub fn list_series(&self, limit: usize) -> Vec<SeriesInfo> {
         let st = self
             .state
@@ -512,6 +735,14 @@ impl WatchdogEngine {
             .recent_late_events(limit)
     }
 
+    pub fn revisions(&self, limit: usize) -> Vec<RevisionRecord> {
+        self.state
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .windows
+            .recent_revisions(limit)
+    }
+
     pub fn accounting(&self) -> AccountingSnapshot {
         self.accounting.snapshot()
     }
@@ -526,6 +757,11 @@ impl WatchdogEngine {
         } else {
             st.compressed_bytes_total as f64 / st.sealed_samples_total as f64
         };
+        let chimp_bytes_per_sample = if st.sealed_samples_total == 0 {
+            0.0
+        } else {
+            st.chimp_bytes_total as f64 / st.sealed_samples_total as f64
+        };
         let ratio_vs_raw = if st.compressed_bytes_total == 0 {
             0.0
         } else {
@@ -537,6 +773,12 @@ impl WatchdogEngine {
             st.unsorted_gorilla_bytes_total as f64 / st.compressed_bytes_total as f64
         };
 
+        let (wal_corrupt, wal_trunc) = st
+            .wal
+            .as_ref()
+            .map(|w| (w.corrupt_frames_seen, w.truncated_tail_bytes))
+            .unwrap_or((0, 0));
+
         EngineStats {
             version: env!("CARGO_PKG_VERSION"),
             uptime_secs: now_ms().saturating_sub(self.started_at_ms).max(0) as u64 / 1_000,
@@ -544,21 +786,35 @@ impl WatchdogEngine {
             max_series: self.config.max_series,
             active_windows: st.windows.active_window_count(),
             side_output_buffered: st.windows.side_output_len(),
+            revisions_buffered: st.windows.revision_count(),
             late_policy: self.config.late_policy.as_str(),
             accounting: self.accounting.snapshot(),
             compression: CompressionStats {
                 sealed_chunks: st.sealed_chunks.len(),
                 sealed_samples: st.sealed_samples_total,
                 compressed_bytes: st.compressed_bytes_total,
+                chimp_bytes: st.chimp_bytes_total,
                 raw_bytes: st.raw_bytes_total,
                 delta_only_bytes: st.delta_only_bytes_total,
                 unsorted_gorilla_bytes: st.unsorted_gorilla_bytes_total,
                 bytes_per_sample,
+                chimp_bytes_per_sample,
                 ratio_vs_raw,
                 ooo_penalty_ratio,
+                gorilla_wins: st.gorilla_wins,
+                chimp_wins: st.chimp_wins,
+                codec_ties: st.codec_ties,
                 histogram: st.histogram_total.clone(),
             },
             watermarks: st.watermarks.snapshot(),
+            storage: StorageStats {
+                persistence_enabled: self.config.data_dir.is_some(),
+                segments_written: st.segments.len() as u64,
+                wal_recovered_records: st.wal_recovered_records,
+                wal_corrupt_frames: wal_corrupt,
+                wal_truncated_tail_bytes: wal_trunc,
+                recent_segments: st.segments.iter().rev().take(20).cloned().collect(),
+            },
             http_requests_total: self.http_requests_total.load(Ordering::Relaxed),
             http_errors_total: self.http_errors_total.load(Ordering::Relaxed),
         }
@@ -568,8 +824,10 @@ impl WatchdogEngine {
         let s = self.stats();
         let a = s.accounting;
         let c = s.compression;
-        let wm_ms = s.watermarks.global_watermark_ms.unwrap_or(0);
-        let mut out = String::with_capacity(2048);
+        let w = s.watermarks;
+        let wd = self.watchdog_report();
+        let wm_ms = w.global_watermark_ms.unwrap_or(0);
+        let mut out = String::with_capacity(4096);
         out.push_str(
             "# HELP watchdog_samples_total Samples grouped by terminal accounting outcome.\n",
         );
@@ -606,9 +864,34 @@ impl WatchdogEngine {
         out.push_str("# TYPE watchdog_active_series gauge\n");
         out.push_str(&format!("watchdog_active_series {}\n", s.active_series));
 
+        out.push_str(
+            "# HELP watchdog_estimated_memory_bytes Estimated memory tracked by circuit breaker.\n",
+        );
+        out.push_str("# TYPE watchdog_estimated_memory_bytes gauge\n");
+        out.push_str(&format!(
+            "watchdog_estimated_memory_bytes {}\n",
+            wd.estimated_memory_bytes
+        ));
+        out.push_str(&format!(
+            "watchdog_memory_breaker_open {}\n",
+            u8::from(wd.memory_breaker_open)
+        ));
+
         out.push_str("# HELP watchdog_global_watermark_ms Global event-time watermark epoch ms.\n");
         out.push_str("# TYPE watchdog_global_watermark_ms gauge\n");
-        out.push_str(&format!("watchdog_global_watermark_ms {}\n", wm_ms));
+        out.push_str(&format!("watchdog_global_watermark_ms {wm_ms}\n"));
+        out.push_str(&format!(
+            "watchdog_poison_clock_quarantined {}\n",
+            w.poison_quarantined_count
+        ));
+        out.push_str(&format!(
+            "watchdog_idle_partitions_evicted {}\n",
+            w.idle_evicted_count
+        ));
+        out.push_str(&format!(
+            "watchdog_revisions_buffered {}\n",
+            s.revisions_buffered
+        ));
 
         out.push_str(
             "# HELP watchdog_gorilla_bytes_per_sample Average Gorilla bytes per sealed sample.\n",
@@ -618,21 +901,32 @@ impl WatchdogEngine {
             "watchdog_gorilla_bytes_per_sample {:.4}\n",
             c.bytes_per_sample
         ));
-
-        out.push_str(
-            "# HELP watchdog_gorilla_ratio_vs_raw Raw bytes divided by Gorilla compressed bytes.\n",
-        );
-        out.push_str("# TYPE watchdog_gorilla_ratio_vs_raw gauge\n");
+        out.push_str(&format!(
+            "watchdog_chimp_bytes_per_sample {:.4}\n",
+            c.chimp_bytes_per_sample
+        ));
         out.push_str(&format!(
             "watchdog_gorilla_ratio_vs_raw {:.4}\n",
             c.ratio_vs_raw
         ));
-
-        out.push_str("# HELP watchdog_sealed_chunks_total Retained immutable Gorilla chunks.\n");
-        out.push_str("# TYPE watchdog_sealed_chunks_total gauge\n");
         out.push_str(&format!(
             "watchdog_sealed_chunks_total {}\n",
             c.sealed_chunks
+        ));
+
+        out.push_str("# HELP watchdog_wal_corrupt_frames_total Corrupt WAL frames quarantined.\n");
+        out.push_str("# TYPE watchdog_wal_corrupt_frames_total counter\n");
+        out.push_str(&format!(
+            "watchdog_wal_corrupt_frames_total {}\n",
+            s.storage.wal_corrupt_frames
+        ));
+        out.push_str(&format!(
+            "watchdog_wal_truncated_tail_bytes {}\n",
+            s.storage.wal_truncated_tail_bytes
+        ));
+        out.push_str(&format!(
+            "watchdog_segments_written_total {}\n",
+            s.storage.segments_written
         ));
 
         out.push_str("# HELP watchdog_http_requests_total HTTP requests served.\n");
@@ -641,8 +935,6 @@ impl WatchdogEngine {
             "watchdog_http_requests_total {}\n",
             s.http_requests_total
         ));
-        out.push_str("# HELP watchdog_http_errors_total HTTP error responses (4xx/5xx).\n");
-        out.push_str("# TYPE watchdog_http_errors_total counter\n");
         out.push_str(&format!(
             "watchdog_http_errors_total {}\n",
             s.http_errors_total
@@ -653,16 +945,17 @@ impl WatchdogEngine {
     /// Generates one deterministic synthetic telemetry tick for live demo deployments.
     pub fn emit_demo_tick(&self, tick: u64) {
         let now = now_ms();
-        let mut batch = Vec::with_capacity(12);
+        let mut batch = Vec::with_capacity(14);
         let partitions = ["us-west-1a", "us-east-1b", "eu-central-1a"];
         for (idx, part) in partitions.iter().enumerate() {
             let mut labels = BTreeMap::new();
             labels.insert("region".to_string(), (*part).to_string());
             labels.insert("service".to_string(), "checkout-api".to_string());
+            labels.insert("tenant".to_string(), "acme".to_string());
+            labels.insert("tier".to_string(), "critical".to_string());
             labels.insert("partition".to_string(), (*part).to_string());
             let phase = (tick as f64) * 0.25 + (idx as f64);
-            let latency = (18.0 + phase.sin() * 4.5).round() * 0.5 + 10.0;
-            // Mild out-of-order jitter on every 5th tick.
+            let latency = 18.0 + phase.sin() * 4.5 + ((tick % 7) as f64) * 0.125;
             let skew = if tick % 5 == 0 && idx == 1 {
                 -1_800
             } else {
@@ -675,7 +968,6 @@ impl WatchdogEngine {
                 ts_ms: Some(now + skew),
                 partition: Some((*part).to_string()),
             });
-            // Steady counter-like gauge illustrating 1-bit XOR=0 efficiency.
             let cpu = if tick % 6 == 0 { 42.5 } else { 42.0 };
             batch.push(RawPoint {
                 metric: "k8s.pod.cpu_pct".to_string(),
@@ -685,11 +977,11 @@ impl WatchdogEngine {
                 partition: Some((*part).to_string()),
             });
         }
-        // Inject an occasional late-past-grace event so side-output stays populated.
         if tick % 12 == 0 {
             let mut labels = BTreeMap::new();
             labels.insert("region".to_string(), "eu-central-1a".to_string());
             labels.insert("service".to_string(), "checkout-api".to_string());
+            labels.insert("tenant".to_string(), "acme".to_string());
             labels.insert("partition".to_string(), "eu-central-1a".to_string());
             batch.push(RawPoint {
                 metric: "http.server.latency_ms".to_string(),
@@ -699,7 +991,6 @@ impl WatchdogEngine {
                 partition: Some("eu-central-1a".to_string()),
             });
         }
-        // Occasional retry duplicate.
         if tick % 10 == 0 {
             if let Some(first) = batch.first().cloned() {
                 batch.push(first);

@@ -4,6 +4,7 @@
 
 use crate::core::crc32c;
 use crate::gorilla::bitstream::{BitReader, BitWriter};
+use crate::gorilla::chimp::chimp_encoded_bytes;
 
 /// Single `(timestamp_ms, value)` sample.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -52,12 +53,26 @@ pub struct GorillaChunk {
     pub delta_only_bytes: usize,
     /// Compressed byte size if encoded in arrival (possibly out-of-order) sequence.
     pub unsorted_gorilla_bytes: usize,
+    /// Head-to-head byte size of clean-room Chimp-style trailing-zero-aware XOR coding.
+    pub chimp_bytes: usize,
 }
 
 impl GorillaChunk {
     #[inline]
     pub fn compressed_bytes(&self) -> usize {
         self.payload.len()
+    }
+
+    #[inline]
+    pub fn codec_winner(&self) -> &'static str {
+        let g = self.payload.len();
+        if self.chimp_bytes > 0 && self.chimp_bytes < g {
+            "chimp"
+        } else if g < self.chimp_bytes || self.chimp_bytes == 0 {
+            "gorilla"
+        } else {
+            "tie"
+        }
     }
 
     #[inline]
@@ -152,6 +167,7 @@ pub fn encode_chunk(
     let raw_bytes = samples.len().saturating_mul(16);
     let delta_only_bytes = estimate_delta_only_bytes(samples);
     let unsorted_gorilla_bytes = unsorted_penalty_bytes.unwrap_or(payload.len());
+    let chimp_bytes = chimp_encoded_bytes(samples);
 
     Ok(GorillaChunk {
         payload,
@@ -170,6 +186,7 @@ pub fn encode_chunk(
         raw_bytes,
         delta_only_bytes,
         unsorted_gorilla_bytes,
+        chimp_bytes,
     })
 }
 

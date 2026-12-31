@@ -1,11 +1,14 @@
 #![forbid(unsafe_code)]
 //! `stream-watchdog`: zero-dependency streaming telemetry ingestion,
-//! event-time watermark tracking, duplicate suppression, conservation
-//! accounting, and Gorilla DoD/XOR time-series compression.
+//! marginal cardinality watchdog, poison-clock-guarded event-time watermarks,
+//! Gorilla vs Chimp time-series compression, WAL + immutable chunk segments,
+//! and conservation accounting.
 
 pub mod api;
 pub mod core;
 pub mod engine;
 pub mod gorilla;
 pub mod ingest;
+pub mod storage;
+pub mod watchdog;
 pub mod watermark;

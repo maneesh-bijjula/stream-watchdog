@@ -1,0 +1,56 @@
+groups:
+  - name: stream-watchdog
+    rules:
+      - alert: WatchdogAccountingDriftNonZero
+        expr: watchdog_accounting_drift != 0
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: "Conservation-of-samples invariant violated (drift={{ $value }})"
+          description: "Ingested samples do not equal the sum of terminal outcome buckets."
+
+      - alert: WatchdogMemoryBreakerOpen
+        expr: watchdog_memory_breaker_open == 1
+        for: 15s
+        labels:
+          severity: critical
+        annotations:
+          summary: "Cardinality memory circuit breaker is open"
+          description: "New non-critical series creation is quarantined to protect process RSS."
+
+      - alert: WatchdogPoisonClockDetected
+        expr: watchdog_poison_clock_quarantined > 0
+        for: 30s
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $value }} partition(s) quarantined for future NTP clock drift"
+          description: "A telemetry source jumped ahead of the healthy cohort median offset."
+
+      - alert: WatchdogLateEventSurge
+        expr: sum(rate(watchdog_samples_total{outcome=~"side_output|late_dropped"}[5m])) / clamp_min(sum(rate(watchdog_samples_total[5m])), 1) > 0.05
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Late-event rate exceeds 5% of total ingestion"
+          description: "Consult /v1/watermarks regret_curve to adjust allowed_lateness_ms."
+
+      - alert: WatchdogCardinalitySheddingActive
+        expr: sum(rate(watchdog_samples_total{outcome=~"shed|quarantined"}[5m])) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "stream-watchdog is shedding or quarantining high-cardinality traffic"
+          description: "Inspect /v1/watchdog/report and export metric_relabel_configs YAML."
+
+      - alert: WatchdogWalCorruptionDetected
+        expr: increase(watchdog_wal_corrupt_frames_total[10m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Corrupt WAL frame(s) quarantined"
+          description: "CRC32C verification isolated one or more bit-flipped WAL frames."

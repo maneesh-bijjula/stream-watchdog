@@ -1,97 +1,86 @@
 # stream-watchdog
 
-Zero-dependency safe Rust (`#![forbid(unsafe_code)]`) streaming telemetry ingestion engine with Gorilla delta-of-delta + IEEE-754 XOR compression, out-of-order hot-head staging, per-partition event-time watermarks, duplicate/retry suppression, bit-level chunk X-Ray verification, and a conservation-of-samples accounting invariant.
+Zero-dependency safe Rust (`#![forbid(unsafe_code)]`) streaming telemetry engine with marginal drop-one-label cardinality attribution, graduated fair-share shedding, poison future-clock watermark quarantine, Pareto completeness/latency regret analysis, DDSketch quantiles, revisioned late windows, Gorilla vs Chimp time-series compression racing, raw TCP backpressure ingestion, and WAL + immutable chunk segments.
 
 ## Architecture
 
 ```mermaid
 flowchart TD
-    Clients["Telemetry Producers (HTTP/1.1 JSON Batch & Text Line Protocol)"]
-    HTTP["Zero-Dep HTTP/1.1 Server (Keep-Alive, Chunked, Slowloris Timeouts)"]
-    Parse["Line & RFC 8259 JSON Parsers (Finite & Cardinality Validation)"]
+    Clients["Producers (HTTP/1.1 JSON, Line Protocol, Raw TCP :8126)"]
+    Ingest["Zero-Dep HTTP/1.1 & TCP Listeners (Deadlines, Backpressure Frames)"]
     Dedup["Bounded Dedup Ring ((series_id, ts_ms) Retry Suppression)"]
-    WM["Per-Partition Event-Time Watermarks (Global Min & Holdback Tracking)"]
-    Win["Tumbling Window Engine (Open -> Fired -> Sealed)"]
+    Guard["Cardinality Watchdog (HLL, Drop-One Attribution, Space-Saving, Memory Breaker)"]
+    Policy["Graduated FSM (Normal -> Warn -> Rollup -> Shed -> Quarantine + Tenant Fair-Share)"]
+    WM["Adaptive Watermarks (Poison Future-Clock Quarantine, Idle Eviction, Pareto Regret)"]
+    Win["Tumbling/Sliding Windows (DDSketch p50/p95/p99 + Revisioned Ledger)"]
     SideOut["Bounded Late-Event Side-Output Ring"]
     OOO["Per-Series OOO Hot-Head Buffer (Monotonic Sort on Seal + Penalty Measure)"]
-    Gorilla["Gorilla Codec (DoD Timestamps + f64 XOR + CRC32C + Zone Maps)"]
-    Query["Range Query Engine (Zone-Map Pruning & Step Downsampling)"]
-    Xray["Chunk X-Ray Verifier (Per-Sample Bit Trace & 0-ULP Proof)"]
+    Codec["Gorilla DoD/XOR vs Chimp Race (CRC32C, Zone Maps, 0-ULP X-Ray)"]
+    WAL["Framed CRC32C WAL & Immutable TSDB Segments (Atomic Manifest + Fault Isolation)"]
     Acct["Conservation Accounting (ingested == sum(outcomes), drift == 0)"]
-    API["REST API, OpenAPI 3.1 & Prometheus /metrics"]
+    API["REST API, Prometheus /metrics, Relabel YAML, Grafana & Alerts"]
 
-    Clients --> HTTP
-    HTTP --> Parse
-    Parse --> Dedup
-    Dedup --> WM
+    Clients --> Ingest
+    Ingest --> Dedup
+    Dedup --> Guard
+    Guard --> Policy
+    Policy -->|Allowed / Rolled-Up| WM
+    Policy -->|Shed / Quarantined| Acct
     WM --> Win
     WM -->|Late past grace| SideOut
     WM -->|On-time / within grace| OOO
-    OOO --> Gorilla
-    Gorilla --> Query
-    Gorilla --> Xray
-    Parse --> Acct
+    OOO --> Codec
+    Codec --> WAL
     Dedup --> Acct
     WM --> Acct
     OOO --> Acct
-    Query --> API
-    Xray --> API
-    SideOut --> API
+    SideOut --> Acct
+    Win --> API
+    Codec --> API
+    WAL --> API
+    Guard --> API
     Acct --> API
 ```
 
-## Key Design Decisions
+## Principal-Level Design Highlights
 
-- **Zero runtime dependencies & `#![forbid(unsafe_code)]`:** Empty `[dependencies]` in `Cargo.toml` for deterministic zero-GC tail latency and zero third-party CVE surface. See [ADR 0001](docs/adr/0001-rust-zero-dependency-data-plane.md).
-- **Exact Gorilla invariants + OOO penalty quantification:** Clamps 5-bit leading zeros to `31`, stores 6-bit `(meaningful_len - 1)` to eliminate the classic 0-length bug, protects chunks with Castagnoli CRC32C, measures unsorted arrival encoding cost before sorting on seal, and exposes `/v1/chunks/{id}/xray` with live `0 ULP` round-trip verification. See [ADR 0002](docs/adr/0002-gorilla-bit-format-and-ooo-staging.md).
-- **Zero-silent-drop accounting invariant:** Every sample entering the engine increments exactly one terminal outcome bucket (`accepted`, `rolled_up`, `side_output`, `late_dropped`, `shed`, `quarantined`, `deduped`, `invalid`), maintaining `drift == 0` at quiescence.
-- **OpenAPI 3.1 contract:** Full specification in [api/openapi.yaml](api/openapi.yaml).
+- **Marginal drop-one-label cardinality attribution:** Goes beyond single-key HLL to detect combinatorial cross-products and 1:1 correlated labels (`pod_ip` vs `container_id`). Automatically rolls up offending keys to `__other__`, isolates noisy tenants, supports shadow dry-run mode, and exports copy-pasteable Prometheus `metric_relabel_configs` YAML (`/v1/watchdog/recommendations/prometheus`). ([ADR 0003](docs/adr/0003-marginal-cardinality-attribution-and-shedding.md))
+- **Poison future-clock quarantine & Pareto Regret curve:** Separates NTP clock drift from network lag using each partition's signed offset relative to the healthy cohort median, evicts idle partitions, exposes `(allowed_lateness_ms, completeness_pct)` knee-points, computes DDSketch (`α = 0.02`) quantiles inside tumbling/sliding windows, and records auditable `retract_and_emit` revisions. ([ADR 0004](docs/adr/0004-poison-clock-quarantine-and-watermark-regret.md))
+- **Gorilla vs Chimp head-to-head codec race:** Clean-room Gorilla-2015 DoD/XOR races clean-room Chimp-style trailing-zero-aware XOR on every sealed chunk, quantifying exact compression trade-offs and OOO penalty with `0 ULP` bit-exact verification via `/v1/chunks/{id}/xray`. ([ADR 0002](docs/adr/0002-gorilla-bit-format-and-ooo-staging.md), [ADR 0005](docs/adr/0005-chimp-vs-gorilla-codec-race.md))
+- **Framed WAL + immutable TSDB segments (not an LSM tree):** CRC32C-checked WAL with torn-tail truncation and mid-file bit-flip quarantine, immutable chunk segments with zone maps and inverted label posting lists, atomic temp+sync+rename manifests with `.bak` fallback, and per-chunk corruption isolation. ([ADR 0006](docs/adr/0006-sealed-chunk-wal-segments.md))
+- **Zero-dependency safe Rust (`#![forbid(unsafe_code)]`):** Empty `[dependencies]` in `Cargo.toml` for deterministic tail latency and zero third-party CVE surface. ([ADR 0001](docs/adr/0001-rust-zero-dependency-data-plane.md))
+- **Operations & Specs:** OpenAPI 3.1 in [api/openapi.yaml](api/openapi.yaml), Grafana dashboard in [deploy/grafana/stream-watchdog-dashboard.json](deploy/grafana/stream-watchdog-dashboard.json), and Prometheus alerts in [deploy/prometheus/alerts.yml](deploy/prometheus/alerts.yml).
 
-## Verified Benchmarks (`v1.0.0`, Apple Silicon release build)
+## Verified Benchmarks (`v2.0.0`, Apple Silicon release build)
 
-### Gorilla Codec (`watchdog-cli bench-codec`, `n = 100,000` samples)
+### Gorilla vs Chimp Codec Race (`watchdog-cli bench-codec`, `n = 100,000` samples)
 
-| Dataset | Raw (16 B/sample) | Delta-Only | Gorilla | Bytes/Sample | Ratio vs Raw | Encode | Decode |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| `steady_gauge` | 1,600,000 B | 1,000,006 B | 31,275 B | 0.313 B | 51.16x | 0.93 ms (107.45M/s) | 0.72 ms (138.75M/s) |
-| `interleaved_ooo` | 1,600,000 B | 1,000,006 B | 481,266 B | 4.813 B | 3.32x | 4.21 ms (23.78M/s) | 3.19 ms (31.37M/s) |
-| `noisy_jitter` | 1,600,000 B | 1,000,006 B | 670,912 B | 6.709 B | 2.38x | 4.91 ms (20.36M/s) | 3.48 ms (28.70M/s) |
+| Dataset | Raw (16 B/s) | Delta-Only | Gorilla (B/s) | Chimp (B/s) | Winner (Size) | Gorilla Enc / Dec* | Chimp Enc / Dec |
+|---|---:|---:|---:|---:|---|---:|---:|
+| `steady_gauge` | 1,600,000 B | 1,000,006 B | 31,275 B (0.313) | 71,898 B (0.719) | `gorilla` | 2.25 ms / 1.29 ms | 0.71 ms / 1.58 ms |
+| `interleaved_ooo` | 1,600,000 B | 1,000,006 B | 481,266 B (4.813) | 521,890 B (5.219) | `gorilla` | 8.82 ms / 4.33 ms | 2.29 ms / 2.67 ms |
+| `noisy_jitter` | 1,600,000 B | 1,000,006 B | 670,912 B (6.709) | 624,298 B (6.243) | `chimp` | 8.59 ms / 3.73 ms | 1.99 ms / 2.41 ms |
 
-`watchdog-cli verify-codec`: `samples=512 compressed=1727B raw=8192B bytes/sample=3.373 ratio=4.74x crc32c=16521ce6 ulp_diff=0`.
+*\*Gorilla `encode_chunk` timing includes the embedded Chimp race size pass.*
 
-### Concurrent HTTP/1.1 Load Test (`watchdog-loadtest`)
+`watchdog-cli verify-codec` (512 samples including `-0.0`, `+0.0`, subnormal, `f64::MIN/MAX`): `gorilla=1727B (3.373 B/s)`, `chimp=618B (1.207 B/s)`, `winner=chimp`, `crc32c=16521ce6`, `ulp_diff=0`.
 
-Run: `4 threads × 100 batches × 200 points = 80,000 points`, `64 series`, `5% OOO`, `2% duplicates`, keep-alive line protocol over loopback TCP:
+### Concurrent Load Tests (`watchdog-loadtest`, loopback TCP)
 
-- **Throughput:** `619,924 pts/s` (`0.129s` total, `0` errors)
-- **Batch Latency (200 pts/batch):** `p50 = 1.07 ms`, `p95 = 1.87 ms`, `p99 = 2.17 ms`, `max = 7.33 ms`
-- **Accounting:** `ingested=80000`, `accepted=73067`, `side_output=5733`, `deduped=1200`, `invalid=0`, **`drift=0`**
-- **Compression (256 sealed chunks / 65,536 samples):** `148,905 B` vs `1,048,576 B` raw (`2.2721 B/sample`, `7.04x`), `624,817 B` delta-only, `164,423 B` unsorted Gorilla (`1.10x` OOO penalty avoided by hot-head sorting)
+| Workload | Points | Throughput | Errors | Batch p50 / p95 / p99 | Key Verified Outcome |
+|---|---:|---:|---:|---|---|
+| HTTP/1.1 steady (`4t × 100 × 200`, 5% OOO, 2% dup) | 80,000 | 426,414 pts/s | 0 | 1.71 / 2.30 / 2.80 ms | Gorilla `2.28 B/s` (`7.03x`) won 256/256 chunks vs Chimp `2.94 B/s`; `1,200` dupes suppressed; `drift=0` |
+| Raw TCP `:8126` steady (`4t × 50 × 50`, per-line `ACK`) | 10,000 | 110,995 pts/s | 0 | 1.50 / 3.74 / 4.43 ms | `142` window revisions emitted; `drift=0` |
+| HTTP/1.1 cardinality bomb (`2t × 50 × 100`, `tier=low`) | 10,000 | 119,229 pts/s | 0 | 1.75 / 2.26 / 3.83 ms | `250` shed, `2,000` quarantined, `0` blast radius to 64 healthy series; cumulative `100,000/100,000`, `drift=0` |
 
 ## Quick Start
 
 ```bash
-cargo run --release --bin watchdog-server
+WATCHDOG_TCP_ADDR=0.0.0.0:8126 WATCHDOG_DATA_DIR=./data \
+  cargo run --release --bin watchdog-server
 ```
 
-Environment variables: `WATCHDOG_HTTP_ADDR` (`0.0.0.0:8080`), `WATCHDOG_ALLOWED_LATENESS_MS` (`2500`), `WATCHDOG_WINDOW_MS` (`10000`), `WATCHDOG_GRACE_MS` (`5000`), `WATCHDOG_FUTURE_SKEW_MS` (`60000`), `WATCHDOG_LATE_POLICY` (`side_output` | `drop_and_count`), `WATCHDOG_CHUNK_CAPACITY` (`256`), `WATCHDOG_MAX_SERIES` (`20000`), `WATCHDOG_DEMO_MODE` (`false`).
-
-```bash
-# Ingest line protocol
-curl -X POST http://127.0.0.1:8080/v1/ingest/line \
-  -H 'Content-Type: text/plain' \
-  --data-binary $'http.latency,region=us-west,partition=p0 18.75 1767139200000\n'
-
-# Inspect conservation accounting, watermarks, chunks, and Prometheus metrics
-curl http://127.0.0.1:8080/v1/accounting
-curl http://127.0.0.1:8080/v1/watermarks
-curl http://127.0.0.1:8080/v1/chunks
-curl http://127.0.0.1:8080/metrics
-
-# Run codec verification and benchmarks
-cargo run --release --bin watchdog-cli -- verify-codec
-cargo run --release --bin watchdog-cli -- bench-codec
-```
+Key endpoints: `/v1/ingest/points`, `/v1/ingest/line`, `/v1/query/range`, `/v1/chunks/{id}/xray`, `/v1/watermarks`, `/v1/windows`, `/v1/revisions`, `/v1/late-events`, `/v1/watchdog/report`, `/v1/watchdog/rules`, `/v1/watchdog/shadow`, `/v1/watchdog/recommendations/prometheus`, `/v1/segments`, `/v1/segments/flush`, `/v1/accounting`, `/v1/stats`, `/metrics`, `/healthz`, `/readyz`.
 
 ## Verification
 
@@ -101,12 +90,11 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-Latest run: 17 unit tests + 3 loopback HTTP integration tests passing, zero clippy warnings, zero runtime dependencies.
+Latest run: **28 unit tests + 3 HTTP integration tests + 4 fault/crash/corruption/TCP/poison-clock tests passing**, zero clippy warnings, zero runtime dependencies.
 
-## Roadmap
+## Next (`v3.0.0`)
 
-- **`v2.0.0`:** Marginal drop-one-label cardinality attribution (HLL + Space-Saving), tenant fair-share shedding FSM, shadow dry-run + Prometheus `metric_relabel_configs` YAML exporter, poison future-clock watermark quarantine + Pareto Regret curve, sliding windows + DDSketch quantiles + revisioned `retract_and_emit` ledger, Chimp-style codec race vs Gorilla, raw TCP `:8126` listener with backpressure frames, WAL + sealed immutable TSDB segments, fault/crash/corruption test suite, Grafana dashboard + Prometheus alerts.
-- **`v3.0.0`:** Deterministic Flight Recorder A/B policy replay, SSE live telemetry stream, React 19 / TypeScript / Tailwind 5-view operator console (Overview, Watermark & Poison-Clock Radar, Cardinality Attribution Lab, Gorilla vs Chimp Bit-X-Ray, Flight Recorder), 2x Retina screenshots, and live Render deployment.
+Deterministic Flight Recorder with A/B policy replay across 6 incident scenarios (`steady-prod`, `ntp-poison-clock`, `straggler-partition`, `combinatorial-cardinality-bomb`, `burst-backpressure`, `noisy-tenant-storm`), SSE live stream, React 19 / TypeScript / Tailwind 5-view operator console (Overview, Watermark & Poison-Clock Radar, Cardinality Attribution Lab, Gorilla vs Chimp Bit-X-Ray, Flight Recorder A/B Diff), 2x Retina screenshots, and live Render deployment.
 
 ## License
 

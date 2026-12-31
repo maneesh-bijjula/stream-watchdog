@@ -1,6 +1,6 @@
 [package]
 name = "stream-watchdog"
-version = "1.0.0"
+version = "2.0.0"
 edition = "2021"
 rust-version = "1.80"
 description = "Zero-dependency Rust streaming telemetry engine with Gorilla DoD/XOR compression, event-time watermarks, duplicate suppression, conservation accounting, and chunk bit-level X-Ray."

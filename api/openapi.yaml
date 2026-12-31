@@ -1,11 +1,12 @@
 openapi: 3.1.0
 info:
   title: stream-watchdog API
-  version: 1.0.0
+  version: 2.0.0
   description: >
-    Zero-dependency Rust streaming telemetry engine with Gorilla DoD/XOR
-    compression, event-time watermarks, duplicate suppression, conservation
-    accounting, and chunk bit-level X-Ray inspection.
+    Zero-dependency Rust streaming telemetry engine with marginal cardinality
+    attribution, poison-clock-guarded watermarks, Pareto regret curve,
+    DDSketch quantiles, revisioned windows, Gorilla vs Chimp codec race,
+    raw TCP backpressure listener, and WAL + immutable chunk segments.
   license:
     name: MIT
 servers:
@@ -14,223 +15,106 @@ paths:
   /healthz:
     get:
       summary: Liveness probe
-      responses:
-        "200":
-          description: Service alive
+      responses: { "200": { description: Alive } }
   /readyz:
     get:
       summary: Readiness probe
       responses:
-        "200":
-          description: Engine ready
-        "503":
-          description: Engine not ready
+        "200": { description: Ready }
+        "503": { description: Not ready }
   /v1/ingest/points:
     post:
       summary: Ingest telemetry samples as JSON
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              oneOf:
-                - $ref: "#/components/schemas/PointBatch"
-                - type: array
-                  items:
-                    $ref: "#/components/schemas/Point"
-                - $ref: "#/components/schemas/Point"
       responses:
-        "202":
-          description: Batch processed
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/BatchResult"
-        "400":
-          description: Invalid payload
-        "413":
-          description: Payload too large
+        "202": { description: Batch processed }
+        "400": { description: Invalid payload }
+        "413": { description: Payload too large }
   /v1/ingest/line:
     post:
       summary: Ingest telemetry samples via text line protocol
-      requestBody:
-        required: true
-        content:
-          text/plain:
-            schema:
-              type: string
-              example: "http.latency,region=us-west,partition=p0 18.75 1767139200000\n"
       responses:
-        "202":
-          description: Batch processed
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/BatchResult"
-        "400":
-          description: Invalid line protocol payload
-        "413":
-          description: Payload too large
+        "202": { description: Batch processed }
+        "400": { description: Invalid payload }
+        "413": { description: Payload too large }
   /v1/query/range:
     get:
-      summary: Query a canonical series over a time range with optional downsampling
+      summary: Query a series range with zone-map pruning and step downsampling
       parameters:
-        - name: series
-          in: query
-          required: true
-          schema:
-            type: string
-        - name: start_ms
-          in: query
-          schema:
-            type: integer
-        - name: end_ms
-          in: query
-          schema:
-            type: integer
-        - name: step_ms
-          in: query
-          schema:
-            type: integer
-        - name: agg
-          in: query
-          schema:
-            type: string
-            enum: [avg, sum, min, max, last, count]
-            default: avg
-      responses:
-        "200":
-          description: Range query result with zone-map chunk pruning metrics
-        "400":
-          description: Invalid query parameters
+        - { name: series, in: query, required: true, schema: { type: string } }
+        - { name: start_ms, in: query, schema: { type: integer } }
+        - { name: end_ms, in: query, schema: { type: integer } }
+        - { name: step_ms, in: query, schema: { type: integer } }
+        - { name: agg, in: query, schema: { type: string, enum: [avg, sum, min, max, last, count] } }
+      responses: { "200": { description: Range result } }
   /v1/series:
     get:
       summary: List active series buffers
-      parameters:
-        - name: limit
-          in: query
-          schema:
-            type: integer
-            default: 100
-      responses:
-        "200":
-          description: Active series list
+      responses: { "200": { description: Active series } }
   /v1/chunks:
     get:
-      summary: List sealed Gorilla-compressed chunks
-      parameters:
-        - name: limit
-          in: query
-          schema:
-            type: integer
-            default: 50
-      responses:
-        "200":
-          description: Sealed chunk metadata and compression comparisons
+      summary: List sealed chunks with Gorilla vs Chimp race metrics
+      responses: { "200": { description: Sealed chunks } }
   /v1/chunks/{chunk_id}/xray:
     get:
-      summary: Inspect per-sample Gorilla bit trace and 0-ULP round-trip proof
+      summary: Per-sample Gorilla bit trace, Chimp comparison, and 0-ULP proof
       parameters:
-        - name: chunk_id
-          in: path
-          required: true
-          schema:
-            type: integer
+        - { name: chunk_id, in: path, required: true, schema: { type: integer } }
       responses:
-        "200":
-          description: Per-sample DoD/XOR bit breakdown and round-trip verification
-        "404":
-          description: Chunk not found
+        "200": { description: Chunk X-Ray }
+        "404": { description: Not found }
   /v1/watermarks:
     get:
-      summary: Inspect global watermark, holdback partition, and per-partition lag
-      responses:
-        "200":
-          description: Watermark snapshot
+      summary: Watermark snapshot with poison-clock quarantine, idle eviction, and Pareto regret curve
+      responses: { "200": { description: Watermark snapshot } }
   /v1/windows:
     get:
-      summary: List recent tumbling event-time windows
-      parameters:
-        - name: limit
-          in: query
-          schema:
-            type: integer
-            default: 50
-      responses:
-        "200":
-          description: Window buckets and lifecycle states
+      summary: Tumbling/sliding windows with DDSketch p50/p95/p99 and revision numbers
+      responses: { "200": { description: Window buckets } }
+  /v1/revisions:
+    get:
+      summary: Auditable revisioned late-update ledger (`retract_and_emit`)
+      responses: { "200": { description: Revisions } }
   /v1/late-events:
     get:
-      summary: Inspect bounded side-output late-event ring
-      parameters:
-        - name: limit
-          in: query
-          schema:
-            type: integer
-            default: 50
+      summary: Bounded side-output late-event ring
+      responses: { "200": { description: Late events } }
+  /v1/watchdog/report:
+    get:
+      summary: Marginal drop-one-label attribution, FSM states, tenant fair-share usage, and Space-Saving offenders
+      responses: { "200": { description: Watchdog report } }
+  /v1/watchdog/rules:
+    post:
+      summary: Create or update a shadow/enforce rollup rule
+      responses: { "200": { description: Rule saved } }
+  /v1/watchdog/shadow:
+    post:
+      summary: Toggle global shadow dry-run evaluation mode
+      responses: { "200": { description: Shadow mode updated } }
+  /v1/watchdog/recommendations/prometheus:
+    get:
+      summary: Export copy-pasteable Prometheus metric_relabel_configs YAML
       responses:
         "200":
-          description: Late events with watermark provenance
+          description: Prometheus relabel YAML
+          content:
+            text/yaml: {}
+  /v1/segments:
+    get:
+      summary: Sealed immutable TSDB segments and WAL recovery counters
+      responses: { "200": { description: Segment stats } }
+  /v1/segments/flush:
+    post:
+      summary: Seal hot-heads and flush an immutable segment directory
+      responses: { "200": { description: Flush result } }
   /v1/accounting:
     get:
-      summary: Conservation-of-Samples accounting invariant snapshot
-      responses:
-        "200":
-          description: Outcome counts and drift (expected 0 at quiescence)
+      summary: Conservation-of-samples accounting invariant snapshot
+      responses: { "200": { description: Accounting snapshot } }
   /v1/stats:
     get:
-      summary: Aggregated engine, compression, watermark, and accounting statistics
-      responses:
-        "200":
-          description: Engine statistics
+      summary: Aggregated engine, compression race, and accounting statistics
+      responses: { "200": { description: Engine stats } }
   /metrics:
     get:
       summary: Prometheus text exposition metrics
-      responses:
-        "200":
-          description: Prometheus metrics payload
-components:
-  schemas:
-    Point:
-      type: object
-      required: [metric, value]
-      properties:
-        metric:
-          type: string
-        labels:
-          type: object
-          additionalProperties:
-            type: string
-        value:
-          type: number
-        ts_ms:
-          type: integer
-        partition:
-          type: string
-    PointBatch:
-      type: object
-      required: [points]
-      properties:
-        points:
-          type: array
-          items:
-            $ref: "#/components/schemas/Point"
-    BatchResult:
-      type: object
-      properties:
-        accepted:
-          type: integer
-        deduped:
-          type: integer
-        side_output:
-          type: integer
-        late_dropped:
-          type: integer
-        quarantined:
-          type: integer
-        invalid:
-          type: integer
-        errors:
-          type: array
-          items:
-            type: string
+      responses: { "200": { description: Prometheus metrics } }

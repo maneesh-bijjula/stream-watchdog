@@ -4,6 +4,7 @@ use crate::core::json::{parse as parse_json, push_escaped_str, push_f64, JsonVal
 use crate::core::line::{parse_line, RawPoint};
 use crate::engine::{now_ms, BatchResult, WatchdogEngine};
 use crate::ingest::http::{HttpRequest, HttpResponse};
+use crate::watchdog::policy::{RuleMode, WatchdogRule};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
@@ -15,7 +16,7 @@ pub fn route(req: &HttpRequest, engine: &WatchdogEngine) -> HttpResponse {
             let mut out = String::from("{");
             let _ = write!(
                 out,
-                "\"service\":\"stream-watchdog\",\"version\":\"{}\",\"status\":\"ok\",\"active_series\":{},\"sealed_chunks\":{},\"drift\":{},\"endpoints\":[\"/healthz\",\"/readyz\",\"/v1/ingest/points\",\"/v1/ingest/line\",\"/v1/query/range\",\"/v1/series\",\"/v1/chunks\",\"/v1/chunks/{{id}}/xray\",\"/v1/watermarks\",\"/v1/windows\",\"/v1/late-events\",\"/v1/accounting\",\"/v1/stats\",\"/metrics\"]",
+                "\"service\":\"stream-watchdog\",\"version\":\"{}\",\"status\":\"ok\",\"active_series\":{},\"sealed_chunks\":{},\"drift\":{},\"endpoints\":[\"/healthz\",\"/readyz\",\"/v1/ingest/points\",\"/v1/ingest/line\",\"/v1/query/range\",\"/v1/series\",\"/v1/chunks\",\"/v1/chunks/{{id}}/xray\",\"/v1/watermarks\",\"/v1/windows\",\"/v1/revisions\",\"/v1/late-events\",\"/v1/watchdog/report\",\"/v1/watchdog/rules\",\"/v1/watchdog/shadow\",\"/v1/watchdog/recommendations/prometheus\",\"/v1/segments\",\"/v1/segments/flush\",\"/v1/accounting\",\"/v1/stats\",\"/metrics\"]",
                 s.version, s.active_series, s.compression.sealed_chunks, s.accounting.drift
             );
             out.push('}');
@@ -43,7 +44,19 @@ pub fn route(req: &HttpRequest, engine: &WatchdogEngine) -> HttpResponse {
         ("GET", "/v1/chunks") => handle_list_chunks(req, engine),
         ("GET", "/v1/watermarks") => handle_watermarks(engine),
         ("GET", "/v1/windows") => handle_windows(req, engine),
+        ("GET", "/v1/revisions") => handle_revisions(req, engine),
         ("GET", "/v1/late-events") => handle_late_events(req, engine),
+        ("GET", "/v1/watchdog/report") => handle_watchdog_report(engine),
+        ("POST", "/v1/watchdog/rules") => handle_set_watchdog_rule(req, engine),
+        ("POST", "/v1/watchdog/shadow") => handle_set_shadow_mode(req, engine),
+        ("GET", "/v1/watchdog/recommendations/prometheus") => HttpResponse::text(
+            200,
+            "OK",
+            "text/yaml; charset=utf-8",
+            engine.prometheus_relabel_yaml(),
+        ),
+        ("GET", "/v1/segments") => handle_list_segments(engine),
+        ("POST", "/v1/segments/flush") => handle_flush_segment(engine),
         ("GET", "/v1/accounting") => handle_accounting(engine),
         ("GET", "/v1/stats") => handle_stats(engine),
         ("GET", "/metrics") => HttpResponse::text(
@@ -82,10 +95,7 @@ fn handle_ingest_json(req: &HttpRequest, engine: &WatchdogEngine) -> HttpRespons
     let raw_items: &[JsonValue] = if let Some(obj) = parsed.as_object() {
         match obj.get("points").and_then(JsonValue::as_array) {
             Some(arr) => arr,
-            None => {
-                // Allow single point object directly as well.
-                return ingest_json_items(std::slice::from_ref(&parsed), engine);
-            }
+            None => return ingest_json_items(std::slice::from_ref(&parsed), engine),
         }
     } else if let Some(arr) = parsed.as_array() {
         arr
@@ -110,9 +120,7 @@ fn ingest_json_items(items: &[JsonValue], engine: &WatchdogEngine) -> HttpRespon
         let Some(obj) = item.as_object() else {
             invalid_parse += 1;
             engine.record_invalid_input();
-            if parse_errors.len() < 16 {
-                parse_errors.push("each point must be a JSON object".to_string());
-            }
+            push_err(&mut parse_errors, "each point must be a JSON object");
             continue;
         };
         let metric = match obj.get("metric").and_then(JsonValue::as_str) {
@@ -120,9 +128,7 @@ fn ingest_json_items(items: &[JsonValue], engine: &WatchdogEngine) -> HttpRespon
             None => {
                 invalid_parse += 1;
                 engine.record_invalid_input();
-                if parse_errors.len() < 16 {
-                    parse_errors.push("point missing string field 'metric'".to_string());
-                }
+                push_err(&mut parse_errors, "point missing string field 'metric'");
                 continue;
             }
         };
@@ -131,9 +137,7 @@ fn ingest_json_items(items: &[JsonValue], engine: &WatchdogEngine) -> HttpRespon
             None => {
                 invalid_parse += 1;
                 engine.record_invalid_input();
-                if parse_errors.len() < 16 {
-                    parse_errors.push("point missing numeric field 'value'".to_string());
-                }
+                push_err(&mut parse_errors, "point missing numeric field 'value'");
                 continue;
             }
         };
@@ -144,9 +148,7 @@ fn ingest_json_items(items: &[JsonValue], engine: &WatchdogEngine) -> HttpRespon
                 None => {
                     invalid_parse += 1;
                     engine.record_invalid_input();
-                    if parse_errors.len() < 16 {
-                        parse_errors.push("field 'ts_ms' must be an integer".to_string());
-                    }
+                    push_err(&mut parse_errors, "field 'ts_ms' must be an integer");
                     continue;
                 }
             },
@@ -169,10 +171,7 @@ fn ingest_json_items(items: &[JsonValue], engine: &WatchdogEngine) -> HttpRespon
                 None => {
                     invalid_parse += 1;
                     engine.record_invalid_input();
-                    if parse_errors.len() < 16 {
-                        parse_errors
-                            .push("field 'labels' must be an object of strings".to_string());
-                    }
+                    push_err(&mut parse_errors, "field 'labels' must be an object");
                     continue;
                 }
             }
@@ -193,7 +192,13 @@ fn ingest_json_items(items: &[JsonValue], engine: &WatchdogEngine) -> HttpRespon
             res.errors.push(e);
         }
     }
-    let status = if res.invalid > 0 && res.accepted == 0 && res.side_output == 0 && res.deduped == 0
+    let status = if res.invalid > 0
+        && res.accepted == 0
+        && res.rolled_up == 0
+        && res.side_output == 0
+        && res.deduped == 0
+        && res.shed == 0
+        && res.quarantined == 0
     {
         (400, "Bad Request")
     } else {
@@ -238,7 +243,13 @@ fn handle_ingest_line(req: &HttpRequest, engine: &WatchdogEngine) -> HttpRespons
             res.errors.push(e);
         }
     }
-    let status = if res.invalid > 0 && res.accepted == 0 && res.side_output == 0 && res.deduped == 0
+    let status = if res.invalid > 0
+        && res.accepted == 0
+        && res.rolled_up == 0
+        && res.side_output == 0
+        && res.deduped == 0
+        && res.shed == 0
+        && res.quarantined == 0
     {
         (400, "Bad Request")
     } else {
@@ -338,11 +349,13 @@ fn handle_list_chunks(req: &HttpRequest, engine: &WatchdogEngine) -> HttpRespons
         push_escaped_str(&mut out, &r.series_key);
         let _ = write!(
             out,
-            ",\"sample_count\":{},\"min_ts\":{},\"max_ts\":{},\"compressed_bytes\":{},\"raw_bytes\":{},\"delta_only_bytes\":{},\"unsorted_gorilla_bytes\":{},\"bytes_per_sample\":{:.4},\"ratio_vs_raw\":{:.4},\"crc32c\":\"{:08x}\"}}",
+            ",\"sample_count\":{},\"min_ts\":{},\"max_ts\":{},\"compressed_bytes\":{},\"chimp_bytes\":{},\"codec_winner\":\"{}\",\"raw_bytes\":{},\"delta_only_bytes\":{},\"unsorted_gorilla_bytes\":{},\"bytes_per_sample\":{:.4},\"ratio_vs_raw\":{:.4},\"crc32c\":\"{:08x}\"}}",
             c.sample_count,
             c.zone.min_ts,
             c.zone.max_ts,
             c.compressed_bytes(),
+            c.chimp_bytes,
+            c.codec_winner(),
             c.raw_bytes,
             c.delta_only_bytes,
             c.unsorted_gorilla_bytes,
@@ -366,10 +379,12 @@ fn handle_chunk_xray(chunk_id: u64, engine: &WatchdogEngine) -> HttpResponse {
             push_escaped_str(&mut out, &rec.series_key);
             let _ = write!(
                 out,
-                ",\"sample_count\":{},\"bit_len\":{},\"compressed_bytes\":{},\"raw_bytes\":{},\"delta_only_bytes\":{},\"unsorted_gorilla_bytes\":{},\"bytes_per_sample\":{:.4},\"ratio_vs_raw\":{:.4},\"crc32c\":\"{:08x}\",\"round_trip_exact\":{},\"max_ulp_diff\":{},\"histogram\":",
+                ",\"sample_count\":{},\"bit_len\":{},\"compressed_bytes\":{},\"chimp_bytes\":{},\"codec_winner\":\"{}\",\"raw_bytes\":{},\"delta_only_bytes\":{},\"unsorted_gorilla_bytes\":{},\"bytes_per_sample\":{:.4},\"ratio_vs_raw\":{:.4},\"crc32c\":\"{:08x}\",\"round_trip_exact\":{},\"max_ulp_diff\":{},\"histogram\":",
                 c.sample_count,
                 c.bit_len,
                 c.compressed_bytes(),
+                c.chimp_bytes,
+                c.codec_winner(),
                 c.raw_bytes,
                 c.delta_only_bytes,
                 c.unsorted_gorilla_bytes,
@@ -428,9 +443,29 @@ fn handle_watermarks(engine: &WatchdogEngine) -> HttpResponse {
     }
     let _ = write!(
         out,
-        ",\"allowed_lateness_ms\":{},\"grace_ms\":{},\"future_skew_ms\":{},\"partitions\":[",
-        wm.allowed_lateness_ms, wm.grace_ms, wm.future_skew_ms
+        ",\"allowed_lateness_ms\":{},\"grace_ms\":{},\"future_skew_ms\":{},\"poison_clock_threshold_ms\":{},\"idle_source_after_ms\":{},\"cohort_median_offset_ms\":{},\"poison_quarantined_count\":{},\"idle_evicted_count\":{},\"recommended_lateness_p95_ms\":{},\"recommended_lateness_p99_ms\":{},\"regret_curve\":[",
+        wm.allowed_lateness_ms,
+        wm.grace_ms,
+        wm.future_skew_ms,
+        wm.poison_clock_threshold_ms,
+        wm.idle_source_after_ms,
+        wm.cohort_median_offset_ms,
+        wm.poison_quarantined_count,
+        wm.idle_evicted_count,
+        wm.recommended_lateness_p95_ms,
+        wm.recommended_lateness_p99_ms
     );
+    for (i, pt) in wm.regret_curve.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(
+            out,
+            "{{\"allowed_lateness_ms\":{},\"completeness_pct\":{:.2},\"late_drop_pct\":{:.2}}}",
+            pt.allowed_lateness_ms, pt.completeness_pct, pt.late_drop_pct
+        );
+    }
+    out.push_str("],\"partitions\":[");
     for (i, p) in wm.partitions.iter().enumerate() {
         if i > 0 {
             out.push(',');
@@ -439,7 +474,9 @@ fn handle_watermarks(engine: &WatchdogEngine) -> HttpResponse {
         push_escaped_str(&mut out, &p.partition);
         let _ = write!(
             out,
-            ",\"max_event_ts_ms\":{},\"watermark_ms\":{},\"last_ingest_ts_ms\":{},\"samples\":{},\"late_samples\":{},\"future_rejected\":{}}}",
+            ",\"health\":\"{}\",\"median_offset_ms\":{},\"max_event_ts_ms\":{},\"watermark_ms\":{},\"last_ingest_ts_ms\":{},\"samples\":{},\"late_samples\":{},\"future_rejected\":{}}}",
+            p.health.as_str(),
+            p.median_offset_ms,
             p.max_event_ts_ms,
             p.watermark_ms,
             p.last_ingest_ts_ms,
@@ -464,10 +501,11 @@ fn handle_windows(req: &HttpRequest, engine: &WatchdogEngine) -> HttpResponse {
         push_escaped_str(&mut out, &w.series_key);
         let _ = write!(
             out,
-            ",\"window_start_ms\":{},\"window_end_ms\":{},\"state\":\"{}\",\"count\":{},\"late_count\":{},\"sum\":",
+            ",\"window_start_ms\":{},\"window_end_ms\":{},\"state\":\"{}\",\"revision\":{},\"count\":{},\"late_count\":{},\"sum\":",
             w.window_start_ms,
             w.window_end_ms,
             w.state.as_str(),
+            w.revision,
             w.count,
             w.late_count
         );
@@ -478,6 +516,46 @@ fn handle_windows(req: &HttpRequest, engine: &WatchdogEngine) -> HttpResponse {
         push_f64(&mut out, w.min);
         out.push_str(",\"max\":");
         push_f64(&mut out, w.max);
+        out.push_str(",\"p50\":");
+        push_f64(&mut out, w.p50);
+        out.push_str(",\"p95\":");
+        push_f64(&mut out, w.p95);
+        out.push_str(",\"p99\":");
+        push_f64(&mut out, w.p99);
+        out.push('}');
+    }
+    out.push_str("]}");
+    HttpResponse::json(200, "OK", out)
+}
+
+fn handle_revisions(req: &HttpRequest, engine: &WatchdogEngine) -> HttpResponse {
+    let limit = parse_limit(req, 50, 500);
+    let items = engine.revisions(limit);
+    let mut out = String::from("{\"revisions\":[");
+    for (i, r) in items.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "{{\"seq\":{},\"series_key\":", r.seq);
+        push_escaped_str(&mut out, &r.series_key);
+        out.push_str(",\"cause_partition\":");
+        push_escaped_str(&mut out, &r.cause_partition);
+        let _ = write!(
+            out,
+            ",\"window_start_ms\":{},\"window_end_ms\":{},\"revision\":{},\"prev_count\":{},\"new_count\":{},\"lateness_ms\":{},\"watermark_at_arrival_ms\":{},\"prev_sum\":",
+            r.window_start_ms,
+            r.window_end_ms,
+            r.revision,
+            r.prev_count,
+            r.new_count,
+            r.lateness_ms,
+            r.watermark_at_arrival_ms
+        );
+        push_f64(&mut out, r.prev_sum);
+        out.push_str(",\"new_sum\":");
+        push_f64(&mut out, r.new_sum);
+        out.push_str(",\"delta_value\":");
+        push_f64(&mut out, r.delta_value);
         out.push('}');
     }
     out.push_str("]}");
@@ -513,6 +591,213 @@ fn handle_late_events(req: &HttpRequest, engine: &WatchdogEngine) -> HttpRespons
     HttpResponse::json(200, "OK", out)
 }
 
+fn handle_watchdog_report(engine: &WatchdogEngine) -> HttpResponse {
+    let rep = engine.watchdog_report();
+    let mut out = String::from("{");
+    let _ = write!(
+        out,
+        "\"estimated_memory_bytes\":{},\"max_memory_bytes\":{},\"memory_breaker_open\":{},\"metrics\":[",
+        rep.estimated_memory_bytes, rep.max_memory_bytes, rep.memory_breaker_open
+    );
+    for (i, m) in rep.metrics.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"metric\":");
+        push_escaped_str(&mut out, &m.metric);
+        let _ = write!(
+            out,
+            ",\"state\":\"{}\",\"active_series\":{},\"budget\":{},\"utilization_pct\":{:.2},\"full_series_hll_est\":{},\"shadow_dry_run_active\":{},\"shadow_projected_series\":{},\"shadow_reduction_pct\":{:.2},\"auto_rollup_label\":",
+            m.state.as_str(),
+            m.active_series,
+            m.budget,
+            m.utilization_pct,
+            m.full_series_hll_est,
+            m.shadow_dry_run_active,
+            m.shadow_projected_series,
+            m.shadow_reduction_pct
+        );
+        match m.auto_rollup_label {
+            Some(ref k) => push_escaped_str(&mut out, k),
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"attributions\":[");
+        for (j, a) in m.attributions.iter().enumerate() {
+            if j > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"label_key\":");
+            push_escaped_str(&mut out, &a.label_key);
+            let _ = write!(
+                out,
+                ",\"distinct_values_est\":{},\"series_without_label_est\":{},\"marginal_reduction_pct\":{:.2}}}",
+                a.distinct_values_est, a.series_without_label_est, a.marginal_reduction_pct
+            );
+        }
+        out.push_str("]}");
+    }
+    out.push_str("],\"tenants\":[");
+    for (i, t) in rep.tenants.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"tenant\":");
+        push_escaped_str(&mut out, &t.tenant);
+        let _ = write!(
+            out,
+            ",\"active_series\":{},\"budget\":{},\"shed_total\":{},\"quarantined_total\":{}}}",
+            t.active_series, t.budget, t.shed_total, t.quarantined_total
+        );
+    }
+    out.push_str("],\"top_offenders\":[");
+    for (i, h) in rep.top_offenders.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"item\":");
+        push_escaped_str(&mut out, &h.item);
+        let _ = write!(
+            out,
+            ",\"count\":{},\"max_error\":{}}}",
+            h.count, h.max_error
+        );
+    }
+    out.push_str("],\"rules\":[");
+    for (i, r) in rep.rules.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"metric\":");
+        push_escaped_str(&mut out, &r.metric);
+        let _ = write!(out, ",\"mode\":\"{}\",\"drop_labels\":[", r.mode.as_str());
+        for (j, k) in r.drop_labels.iter().enumerate() {
+            if j > 0 {
+                out.push(',');
+            }
+            push_escaped_str(&mut out, k);
+        }
+        out.push_str("],\"series_budget\":");
+        match r.series_budget {
+            Some(b) => {
+                let _ = write!(out, "{b}");
+            }
+            None => out.push_str("null"),
+        }
+        out.push('}');
+    }
+    out.push_str("]}");
+    HttpResponse::json(200, "OK", out)
+}
+
+fn handle_set_watchdog_rule(req: &HttpRequest, engine: &WatchdogEngine) -> HttpResponse {
+    let text = match std::str::from_utf8(&req.body) {
+        Ok(s) => s,
+        Err(_) => return HttpResponse::error(400, "Bad Request", "invalid UTF-8"),
+    };
+    let val = match parse_json(text) {
+        Ok(v) => v,
+        Err(e) => return HttpResponse::error(400, "Bad Request", &format!("invalid JSON: {e}")),
+    };
+    let Some(obj) = val.as_object() else {
+        return HttpResponse::error(400, "Bad Request", "expected JSON object");
+    };
+    let Some(metric) = obj.get("metric").and_then(JsonValue::as_str) else {
+        return HttpResponse::error(400, "Bad Request", "missing 'metric'");
+    };
+    let drop_labels = obj
+        .get("drop_labels")
+        .and_then(JsonValue::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(JsonValue::as_str)
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let mode = match obj.get("mode").and_then(JsonValue::as_str) {
+        Some("shadow") => RuleMode::Shadow,
+        _ => RuleMode::Enforce,
+    };
+    let series_budget = obj
+        .get("series_budget")
+        .and_then(JsonValue::as_i64)
+        .filter(|&n| n > 0)
+        .map(|n| n as usize);
+
+    engine.set_watchdog_rule(WatchdogRule {
+        metric: metric.to_string(),
+        drop_labels,
+        mode,
+        series_budget,
+    });
+    HttpResponse::json(200, "OK", "{\"status\":\"rule_saved\"}".to_string())
+}
+
+fn handle_set_shadow_mode(req: &HttpRequest, engine: &WatchdogEngine) -> HttpResponse {
+    let text = match std::str::from_utf8(&req.body) {
+        Ok(s) => s,
+        Err(_) => return HttpResponse::error(400, "Bad Request", "invalid UTF-8"),
+    };
+    let val = match parse_json(text) {
+        Ok(v) => v,
+        Err(e) => return HttpResponse::error(400, "Bad Request", &format!("invalid JSON: {e}")),
+    };
+    let enabled = val
+        .as_object()
+        .and_then(|o| o.get("enabled"))
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+    engine.set_shadow_dry_run(enabled);
+    HttpResponse::json(200, "OK", format!("{{\"shadow_dry_run\":{enabled}}}"))
+}
+
+fn handle_list_segments(engine: &WatchdogEngine) -> HttpResponse {
+    let st = engine.stats().storage;
+    let mut out = String::from("{");
+    let _ = write!(
+        out,
+        "\"persistence_enabled\":{},\"segments_written\":{},\"wal_recovered_records\":{},\"wal_corrupt_frames\":{},\"wal_truncated_tail_bytes\":{},\"segments\":[",
+        st.persistence_enabled,
+        st.segments_written,
+        st.wal_recovered_records,
+        st.wal_corrupt_frames,
+        st.wal_truncated_tail_bytes
+    );
+    for (i, seg) in st.recent_segments.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(
+            out,
+            "{{\"segment_id\":{},\"chunk_count\":{},\"min_ts\":{},\"max_ts\":{},\"chunks_crc32c\":\"{:08x}\",\"index_crc32c\":\"{:08x}\",\"dict_crc32c\":\"{:08x}\"}}",
+            seg.segment_id,
+            seg.chunk_count,
+            seg.min_ts,
+            seg.max_ts,
+            seg.chunks_crc32c,
+            seg.index_crc32c,
+            seg.dict_crc32c
+        );
+    }
+    out.push_str("]}");
+    HttpResponse::json(200, "OK", out)
+}
+
+fn handle_flush_segment(engine: &WatchdogEngine) -> HttpResponse {
+    match engine.flush_segment() {
+        Ok(Some(seg)) => HttpResponse::json(
+            200,
+            "OK",
+            format!(
+                "{{\"flushed\":true,\"segment_id\":{},\"chunk_count\":{}}}",
+                seg.segment_id, seg.chunk_count
+            ),
+        ),
+        Ok(None) => HttpResponse::json(200, "OK", "{\"flushed\":false}".to_string()),
+        Err(e) => HttpResponse::error(500, "Internal Server Error", &e),
+    }
+}
+
 fn handle_accounting(engine: &WatchdogEngine) -> HttpResponse {
     let a = engine.accounting();
     let mut out = String::new();
@@ -526,13 +811,14 @@ fn handle_stats(engine: &WatchdogEngine) -> HttpResponse {
     let mut out = String::from("{");
     let _ = write!(
         out,
-        "\"version\":\"{}\",\"uptime_secs\":{},\"active_series\":{},\"max_series\":{},\"active_windows\":{},\"side_output_buffered\":{},\"late_policy\":\"{}\",\"http_requests_total\":{},\"http_errors_total\":{},\"accounting\":",
+        "\"version\":\"{}\",\"uptime_secs\":{},\"active_series\":{},\"max_series\":{},\"active_windows\":{},\"side_output_buffered\":{},\"revisions_buffered\":{},\"late_policy\":\"{}\",\"http_requests_total\":{},\"http_errors_total\":{},\"accounting\":",
         s.version,
         s.uptime_secs,
         s.active_series,
         s.max_series,
         s.active_windows,
         s.side_output_buffered,
+        s.revisions_buffered,
         s.late_policy,
         s.http_requests_total,
         s.http_errors_total
@@ -540,16 +826,21 @@ fn handle_stats(engine: &WatchdogEngine) -> HttpResponse {
     push_accounting_json(&mut out, &s.accounting);
     let _ = write!(
         out,
-        ",\"compression\":{{\"sealed_chunks\":{},\"sealed_samples\":{},\"compressed_bytes\":{},\"raw_bytes\":{},\"delta_only_bytes\":{},\"unsorted_gorilla_bytes\":{},\"bytes_per_sample\":{:.4},\"ratio_vs_raw\":{:.4},\"ooo_penalty_ratio\":{:.4},\"histogram\":",
+        ",\"compression\":{{\"sealed_chunks\":{},\"sealed_samples\":{},\"compressed_bytes\":{},\"chimp_bytes\":{},\"raw_bytes\":{},\"delta_only_bytes\":{},\"unsorted_gorilla_bytes\":{},\"bytes_per_sample\":{:.4},\"chimp_bytes_per_sample\":{:.4},\"ratio_vs_raw\":{:.4},\"ooo_penalty_ratio\":{:.4},\"gorilla_wins\":{},\"chimp_wins\":{},\"codec_ties\":{},\"histogram\":",
         c.sealed_chunks,
         c.sealed_samples,
         c.compressed_bytes,
+        c.chimp_bytes,
         c.raw_bytes,
         c.delta_only_bytes,
         c.unsorted_gorilla_bytes,
         c.bytes_per_sample,
+        c.chimp_bytes_per_sample,
         c.ratio_vs_raw,
-        c.ooo_penalty_ratio
+        c.ooo_penalty_ratio,
+        c.gorilla_wins,
+        c.chimp_wins,
+        c.codec_ties
     );
     push_histogram_json(&mut out, &c.histogram);
     out.push_str("}}");
@@ -595,8 +886,15 @@ fn format_batch_result(res: &BatchResult) -> String {
     let mut out = String::new();
     let _ = write!(
         out,
-        "{{\"accepted\":{},\"deduped\":{},\"side_output\":{},\"late_dropped\":{},\"quarantined\":{},\"invalid\":{},\"errors\":[",
-        res.accepted, res.deduped, res.side_output, res.late_dropped, res.quarantined, res.invalid
+        "{{\"accepted\":{},\"rolled_up\":{},\"deduped\":{},\"side_output\":{},\"late_dropped\":{},\"shed\":{},\"quarantined\":{},\"invalid\":{},\"errors\":[",
+        res.accepted,
+        res.rolled_up,
+        res.deduped,
+        res.side_output,
+        res.late_dropped,
+        res.shed,
+        res.quarantined,
+        res.invalid
     );
     for (i, err) in res.errors.iter().enumerate() {
         if i > 0 {
@@ -606,6 +904,12 @@ fn format_batch_result(res: &BatchResult) -> String {
     }
     out.push_str("]}");
     out
+}
+
+fn push_err(errors: &mut Vec<String>, msg: &str) {
+    if errors.len() < 16 {
+        errors.push(msg.to_string());
+    }
 }
 
 fn parse_limit(req: &HttpRequest, default: usize, max: usize) -> usize {
