@@ -104,7 +104,7 @@ pub fn serve(listener: TcpListener, engine: Arc<WatchdogEngine>, shutdown: Arc<A
                     engine.record_http_request(true);
                     let resp =
                         HttpResponse::error(503, "Service Unavailable", "worker queue saturated");
-                    let _ = write_response(&mut full_stream, &resp, true);
+                    let _ = write_response(&mut full_stream, &resp, true, false);
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -142,7 +142,7 @@ fn handle_connection(stream: TcpStream, engine: &Arc<WatchdogEngine>, shutdown: 
             Err((status, reason, msg)) => {
                 engine.record_http_request(true);
                 let resp = HttpResponse::error(status, reason, &msg);
-                let _ = write_response(&mut writer, &resp, true);
+                let _ = write_response(&mut writer, &resp, true, false);
                 break;
             }
         };
@@ -152,7 +152,7 @@ fn handle_connection(stream: TcpStream, engine: &Arc<WatchdogEngine>, shutdown: 
             if ACTIVE_SSE_CLIENTS.load(Ordering::Relaxed) >= MAX_SSE_CLIENTS {
                 let resp =
                     HttpResponse::error(503, "Service Unavailable", "max SSE subscribers reached");
-                let _ = write_response(&mut writer, &resp, true);
+                let _ = write_response(&mut writer, &resp, true, false);
             } else {
                 // Spawn off the worker pool so long-lived SSE tabs cannot starve ingest requests.
                 if let Ok(mut sse_writer) = writer.try_clone() {
@@ -168,6 +168,7 @@ fn handle_connection(stream: TcpStream, engine: &Arc<WatchdogEngine>, shutdown: 
             break;
         }
 
+        let is_head = req.method == "HEAD";
         let resp = if req.method == "OPTIONS" {
             HttpResponse {
                 status: 204,
@@ -175,12 +176,16 @@ fn handle_connection(stream: TcpStream, engine: &Arc<WatchdogEngine>, shutdown: 
                 content_type: "text/plain",
                 body: Vec::new(),
             }
+        } else if is_head {
+            let mut get_req = req.clone();
+            get_req.method = "GET".to_string();
+            route(&get_req, engine)
         } else {
             route(&req, engine)
         };
         engine.record_http_request(resp.status >= 400);
 
-        if write_response(&mut writer, &resp, close_after).is_err() || close_after {
+        if write_response(&mut writer, &resp, close_after, is_head).is_err() || close_after {
             break;
         }
     }
@@ -430,10 +435,15 @@ fn classify_header_err(e: std::io::Error) -> (u16, &'static str, String) {
     }
 }
 
-fn write_response(writer: &mut TcpStream, resp: &HttpResponse, close: bool) -> std::io::Result<()> {
+fn write_response(
+    writer: &mut TcpStream,
+    resp: &HttpResponse,
+    close: bool,
+    suppress_body: bool,
+) -> std::io::Result<()> {
     let conn = if close { "close" } else { "keep-alive" };
     let head = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Content-Type\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nX-Content-Type-Options: nosniff\r\n\r\n",
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Content-Type\r\nAccess-Control-Allow-Methods: GET, HEAD, POST, OPTIONS\r\nX-Content-Type-Options: nosniff\r\n\r\n",
         resp.status,
         resp.reason,
         resp.content_type,
@@ -441,7 +451,7 @@ fn write_response(writer: &mut TcpStream, resp: &HttpResponse, close: bool) -> s
         conn
     );
     writer.write_all(head.as_bytes())?;
-    if !resp.body.is_empty() {
+    if !suppress_body && !resp.body.is_empty() {
         writer.write_all(&resp.body)?;
     }
     writer.flush()

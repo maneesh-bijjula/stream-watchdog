@@ -1,6 +1,10 @@
 # stream-watchdog
 
-Zero-dependency safe Rust (`#![forbid(unsafe_code)]`) streaming telemetry engine with marginal drop-one-label cardinality attribution, graduated fair-share shedding, poison future-clock watermark quarantine, Pareto completeness/latency regret analysis, DDSketch quantiles, revisioned late windows, Gorilla vs Chimp compression racing, raw TCP backpressure ingestion, WAL + immutable chunk segments, deterministic A/B Flight Recorder replay, and an embedded React 19 operator console.
+A **zero-dependency safe Rust** (`#![forbid(unsafe_code)]`, empty `[dependencies]`) streaming telemetry engine combining **marginal drop-one-label cardinality attribution** (HLL + Space-Saving), **graduated tenant-fair-share shedding**, **poison future-clock watermark quarantine**, a **Pareto completeness/latency regret curve**, **DDSketch (`α = 0.02`) quantiles** inside tumbling and sliding windows, **revisioned `retract_and_emit` late updates**, a **clean-room Gorilla-2015 DoD/XOR vs Chimp codec race** with **`0 ULP` bit-exact X-Ray**, a **raw TCP `:8126` backpressure listener**, **framed CRC32C WAL + immutable TSDB chunk segments**, a **deterministic Flight Recorder A/B policy replay lab**, and an embedded **React 19 / TypeScript / Tailwind** operator console.
+
+**[Open Live Demo →](https://stream-watchdog.onrender.com)**
+
+![stream-watchdog Overview showing live SSE telemetry, Conservation-of-Samples equation bar with DRIFT=0, Gorilla vs Chimp chunk race table, Poison-Clock count, and live incident injector](https://raw.githubusercontent.com/maneesh-bijjula/stream-watchdog/main/docs/screenshots/01-overview.png)
 
 ## Architecture
 
@@ -46,22 +50,15 @@ flowchart TD
     API --> UI
 ```
 
-## Console Preview (2x Retina)
+## Console Walkthrough
 
-### Command Center & Conservation Equation Bar
-![stream-watchdog Overview](https://raw.githubusercontent.com/maneesh-bijjula/stream-watchdog/main/docs/screenshots/01-overview.png)
+| Poison-Clock Radar, Pareto Regret Curve & Revisioned Windows | Marginal Drop-One-Label Cardinality Lab & Relabel YAML |
+| :---: | :---: |
+| ![Watermark radar flagging host-ntp-drift as POISON CLOCK at +35s, p-stalled as IDLE EVICTED, Pareto Regret curve with p95/p99 knee-points, DDSketch windows, and revision ledger](https://raw.githubusercontent.com/maneesh-bijjula/stream-watchdog/main/docs/screenshots/02-watermarks-radar.png) | ![Marginal drop-one-label cardinality lab attributing 63.8% reduction to user_id while exposing correlated container_id and pod_ip, tenant isolation lanes, and copyable Prometheus metric_relabel_configs YAML](https://raw.githubusercontent.com/maneesh-bijjula/stream-watchdog/main/docs/screenshots/03-cardinality-lab.png) |
 
-### Poison-Clock Radar, Pareto Regret Curve & Revisioned Windows
-![stream-watchdog Watermarks and Radar](https://raw.githubusercontent.com/maneeshbijjula/stream-watchdog/main/docs/screenshots/02-watermarks-radar.png)
-
-### Marginal Drop-One-Label Cardinality Lab & Prometheus Relabel Export
-![stream-watchdog Cardinality Lab](https://raw.githubusercontent.com/maneeshbijjula/stream-watchdog/main/docs/screenshots/03-cardinality-lab.png)
-
-### Gorilla vs Chimp Bit-Strip X-Ray & 0-ULP Proof
-![stream-watchdog Gorilla vs Chimp X-Ray](https://raw.githubusercontent.com/maneeshbijjula/stream-watchdog/main/docs/screenshots/04-gorilla-chimp-xray.png)
-
-### Deterministic Flight Recorder — A/B Policy Replay
-![stream-watchdog Flight Recorder A/B](https://raw.githubusercontent.com/maneeshbijjula/stream-watchdog/main/docs/screenshots/05-flight-recorder-ab.png)
+| Gorilla vs Chimp Bit-Strip X-Ray & `0 ULP` Proof | Deterministic Flight Recorder — A/B Policy Replay |
+| :---: | :---: |
+| ![60-sample Wireshark-style bit-width heatmap comparing Chimp 424B win vs Gorilla 433B vs Delta-Only 606B vs Raw 960B with Sample 0 XOR hex diff and 0 ULP CRC32C verification](https://raw.githubusercontent.com/maneesh-bijjula/stream-watchdog/main/docs/screenshots/04-gorilla-chimp-xray.png) | ![Deterministic A/B policy replay on combinatorial-cardinality-bomb comparing blind_drop vs marginal_rollup preserving +49 rolled-up samples and cutting quarantined drops from 101 to 70 with drift=0](https://raw.githubusercontent.com/maneesh-bijjula/stream-watchdog/main/docs/screenshots/05-flight-recorder-ab.png) |
 
 ## Principal-Level Design Highlights
 
