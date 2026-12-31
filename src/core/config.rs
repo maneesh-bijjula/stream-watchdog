@@ -86,6 +86,7 @@ pub struct Config {
     pub max_body_bytes: usize,
     pub worker_threads: usize,
     pub late_policy: LatePolicy,
+    pub static_dir: Option<String>,
     pub demo_mode: bool,
 }
 
@@ -116,6 +117,7 @@ impl Default for Config {
             max_body_bytes: 4 * 1024 * 1024,
             worker_threads: 8,
             late_policy: LatePolicy::SideOutput,
+            static_dir: None,
             demo_mode: false,
         }
     }
@@ -186,6 +188,12 @@ impl Config {
         if let Ok(v) = env::var("WATCHDOG_AUTO_ROLLUP") {
             cfg.auto_enforce_rollup =
                 matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes");
+        }
+        if let Ok(v) = env::var("WATCHDOG_STATIC_DIR") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                cfg.static_dir = Some(trimmed.to_string());
+            }
         }
         if let Ok(v) = env::var("WATCHDOG_DEMO_MODE") {
             cfg.demo_mode = matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes");

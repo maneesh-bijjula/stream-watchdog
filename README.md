@@ -1,26 +1,29 @@
 # stream-watchdog
 
-Zero-dependency safe Rust (`#![forbid(unsafe_code)]`) streaming telemetry engine with marginal drop-one-label cardinality attribution, graduated fair-share shedding, poison future-clock watermark quarantine, Pareto completeness/latency regret analysis, DDSketch quantiles, revisioned late windows, Gorilla vs Chimp time-series compression racing, raw TCP backpressure ingestion, and WAL + immutable chunk segments.
+Zero-dependency safe Rust (`#![forbid(unsafe_code)]`) streaming telemetry engine with marginal drop-one-label cardinality attribution, graduated fair-share shedding, poison future-clock watermark quarantine, Pareto completeness/latency regret analysis, DDSketch quantiles, revisioned late windows, Gorilla vs Chimp compression racing, raw TCP backpressure ingestion, WAL + immutable chunk segments, deterministic A/B Flight Recorder replay, and an embedded React 19 operator console.
 
 ## Architecture
 
 ```mermaid
 flowchart TD
     Clients["Producers (HTTP/1.1 JSON, Line Protocol, Raw TCP :8126)"]
-    Ingest["Zero-Dep HTTP/1.1 & TCP Listeners (Deadlines, Backpressure Frames)"]
+    Replay["Flight Recorder & A/B Replay Engine (6 Deterministic Scenarios)"]
+    Ingest["Zero-Dep HTTP/1.1, SSE & TCP Listeners (Deadlines, Backpressure)"]
     Dedup["Bounded Dedup Ring ((series_id, ts_ms) Retry Suppression)"]
     Guard["Cardinality Watchdog (HLL, Drop-One Attribution, Space-Saving, Memory Breaker)"]
-    Policy["Graduated FSM (Normal -> Warn -> Rollup -> Shed -> Quarantine + Tenant Fair-Share)"]
+    Policy["Graduated FSM (Normal -> Warn -> Rollup -> Shed -> Quarantine + Fair-Share)"]
     WM["Adaptive Watermarks (Poison Future-Clock Quarantine, Idle Eviction, Pareto Regret)"]
     Win["Tumbling/Sliding Windows (DDSketch p50/p95/p99 + Revisioned Ledger)"]
     SideOut["Bounded Late-Event Side-Output Ring"]
     OOO["Per-Series OOO Hot-Head Buffer (Monotonic Sort on Seal + Penalty Measure)"]
     Codec["Gorilla DoD/XOR vs Chimp Race (CRC32C, Zone Maps, 0-ULP X-Ray)"]
-    WAL["Framed CRC32C WAL & Immutable TSDB Segments (Atomic Manifest + Fault Isolation)"]
+    WAL["Framed CRC32C WAL & Immutable TSDB Segments (Atomic Manifest + Isolation)"]
     Acct["Conservation Accounting (ingested == sum(outcomes), drift == 0)"]
-    API["REST API, Prometheus /metrics, Relabel YAML, Grafana & Alerts"]
+    API["REST API, SSE /v1/events, Prometheus /metrics & Relabel YAML"]
+    UI["Embedded React 19 / TypeScript / Tailwind 5-View Operator Console"]
 
     Clients --> Ingest
+    Replay --> Ingest
     Ingest --> Dedup
     Dedup --> Guard
     Guard --> Policy
@@ -40,18 +43,36 @@ flowchart TD
     WAL --> API
     Guard --> API
     Acct --> API
+    API --> UI
 ```
+
+## Console Preview (2x Retina)
+
+### Command Center & Conservation Equation Bar
+![stream-watchdog Overview](https://raw.githubusercontent.com/maneesh-bijjula/stream-watchdog/main/docs/screenshots/01-overview.png)
+
+### Poison-Clock Radar, Pareto Regret Curve & Revisioned Windows
+![stream-watchdog Watermarks and Radar](https://raw.githubusercontent.com/maneeshbijjula/stream-watchdog/main/docs/screenshots/02-watermarks-radar.png)
+
+### Marginal Drop-One-Label Cardinality Lab & Prometheus Relabel Export
+![stream-watchdog Cardinality Lab](https://raw.githubusercontent.com/maneeshbijjula/stream-watchdog/main/docs/screenshots/03-cardinality-lab.png)
+
+### Gorilla vs Chimp Bit-Strip X-Ray & 0-ULP Proof
+![stream-watchdog Gorilla vs Chimp X-Ray](https://raw.githubusercontent.com/maneeshbijjula/stream-watchdog/main/docs/screenshots/04-gorilla-chimp-xray.png)
+
+### Deterministic Flight Recorder — A/B Policy Replay
+![stream-watchdog Flight Recorder A/B](https://raw.githubusercontent.com/maneeshbijjula/stream-watchdog/main/docs/screenshots/05-flight-recorder-ab.png)
 
 ## Principal-Level Design Highlights
 
-- **Marginal drop-one-label cardinality attribution:** Goes beyond single-key HLL to detect combinatorial cross-products and 1:1 correlated labels (`pod_ip` vs `container_id`). Automatically rolls up offending keys to `__other__`, isolates noisy tenants, supports shadow dry-run mode, and exports copy-pasteable Prometheus `metric_relabel_configs` YAML (`/v1/watchdog/recommendations/prometheus`). ([ADR 0003](docs/adr/0003-marginal-cardinality-attribution-and-shedding.md))
-- **Poison future-clock quarantine & Pareto Regret curve:** Separates NTP clock drift from network lag using each partition's signed offset relative to the healthy cohort median, evicts idle partitions, exposes `(allowed_lateness_ms, completeness_pct)` knee-points, computes DDSketch (`α = 0.02`) quantiles inside tumbling/sliding windows, and records auditable `retract_and_emit` revisions. ([ADR 0004](docs/adr/0004-poison-clock-quarantine-and-watermark-regret.md))
-- **Gorilla vs Chimp head-to-head codec race:** Clean-room Gorilla-2015 DoD/XOR races clean-room Chimp-style trailing-zero-aware XOR on every sealed chunk, quantifying exact compression trade-offs and OOO penalty with `0 ULP` bit-exact verification via `/v1/chunks/{id}/xray`. ([ADR 0002](docs/adr/0002-gorilla-bit-format-and-ooo-staging.md), [ADR 0005](docs/adr/0005-chimp-vs-gorilla-codec-race.md))
-- **Framed WAL + immutable TSDB segments (not an LSM tree):** CRC32C-checked WAL with torn-tail truncation and mid-file bit-flip quarantine, immutable chunk segments with zone maps and inverted label posting lists, atomic temp+sync+rename manifests with `.bak` fallback, and per-chunk corruption isolation. ([ADR 0006](docs/adr/0006-sealed-chunk-wal-segments.md))
-- **Zero-dependency safe Rust (`#![forbid(unsafe_code)]`):** Empty `[dependencies]` in `Cargo.toml` for deterministic tail latency and zero third-party CVE surface. ([ADR 0001](docs/adr/0001-rust-zero-dependency-data-plane.md))
-- **Operations & Specs:** OpenAPI 3.1 in [api/openapi.yaml](api/openapi.yaml), Grafana dashboard in [deploy/grafana/stream-watchdog-dashboard.json](deploy/grafana/stream-watchdog-dashboard.json), and Prometheus alerts in [deploy/prometheus/alerts.yml](deploy/prometheus/alerts.yml).
+- **Marginal drop-one-label cardinality attribution:** Detects combinatorial cross-products and 1:1 correlated labels (`pod_ip` vs `container_id`) that single-key HLL misses. Rolls up toxic keys to `__other__`, isolates noisy tenants, supports shadow dry-run mode, and exports copy-pasteable Prometheus `metric_relabel_configs` YAML. ([ADR 0003](docs/adr/0003-marginal-cardinality-attribution-and-shedding.md))
+- **Poison future-clock quarantine & Pareto Regret curve:** Separates NTP drift from network lag via cohort median signed offsets, evicts idle partitions, computes live `(allowed_lateness_ms, completeness_pct)` knee-points, maintains DDSketch (`α = 0.02`) quantiles across tumbling/sliding windows, and logs auditable `retract_and_emit` revisions. ([ADR 0004](docs/adr/0004-poison-clock-quarantine-and-watermark-regret.md))
+- **Gorilla vs Chimp head-to-head codec race:** Clean-room Gorilla-2015 DoD/XOR races clean-room Chimp-style trailing-zero-aware XOR on every sealed chunk, measuring unsorted OOO penalties and proving `0 ULP` bit-exact round-trips via `/v1/chunks/{id}/xray`. ([ADR 0002](docs/adr/0002-gorilla-bit-format-and-ooo-staging.md), [ADR 0005](docs/adr/0005-chimp-vs-gorilla-codec-race.md))
+- **Framed WAL + immutable TSDB segments (not an LSM tree):** CRC32C-checked WAL with torn-tail truncation and mid-file bit-flip quarantine, immutable chunk segments with zone maps and inverted label posting lists, atomic manifests with `.bak` fallback, and per-chunk fault isolation. ([ADR 0006](docs/adr/0006-sealed-chunk-wal-segments.md))
+- **Zero-dependency safe Rust (`#![forbid(unsafe_code)]`):** Empty `[dependencies]` in `Cargo.toml`, deterministic tail latency, zero third-party CVE surface, embedded static asset serving for `web/dist`, and bounded SSE subscribers. ([ADR 0001](docs/adr/0001-rust-zero-dependency-data-plane.md))
+- **Specs & Observability:** [api/openapi.yaml](api/openapi.yaml) (OpenAPI 3.1), [deploy/grafana/stream-watchdog-dashboard.json](deploy/grafana/stream-watchdog-dashboard.json), and [deploy/prometheus/alerts.yml](deploy/prometheus/alerts.yml).
 
-## Verified Benchmarks (`v2.0.0`, Apple Silicon release build)
+## Verified Benchmarks (Apple Silicon release build)
 
 ### Gorilla vs Chimp Codec Race (`watchdog-cli bench-codec`, `n = 100,000` samples)
 
@@ -76,11 +97,16 @@ flowchart TD
 ## Quick Start
 
 ```bash
-WATCHDOG_TCP_ADDR=0.0.0.0:8126 WATCHDOG_DATA_DIR=./data \
+# Build the React 19 console and run the single-binary server with live demo scenarios
+cd web && npm ci && npm run build && cd ..
+WATCHDOG_STATIC_DIR=./web/dist WATCHDOG_DEMO_MODE=true \
+  WATCHDOG_LATE_POLICY=retract_and_emit WATCHDOG_METRIC_BUDGET=120 \
+  WATCHDOG_TENANT_BUDGET=150 WATCHDOG_CHUNK_CAPACITY=64 \
+  WATCHDOG_TCP_ADDR=0.0.0.0:8126 \
   cargo run --release --bin watchdog-server
 ```
 
-Key endpoints: `/v1/ingest/points`, `/v1/ingest/line`, `/v1/query/range`, `/v1/chunks/{id}/xray`, `/v1/watermarks`, `/v1/windows`, `/v1/revisions`, `/v1/late-events`, `/v1/watchdog/report`, `/v1/watchdog/rules`, `/v1/watchdog/shadow`, `/v1/watchdog/recommendations/prometheus`, `/v1/segments`, `/v1/segments/flush`, `/v1/accounting`, `/v1/stats`, `/metrics`, `/healthz`, `/readyz`.
+Open `http://127.0.0.1:8080`. Container image: `docker build -t stream-watchdog .` or pull `ghcr.io/maneesh-bijjula/stream-watchdog:3.0.0`.
 
 ## Verification
 
@@ -88,13 +114,10 @@ Key endpoints: `/v1/ingest/points`, `/v1/ingest/line`, `/v1/query/range`, `/v1/c
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
+cd web && npm run typecheck && npm run build
 ```
 
-Latest run: **28 unit tests + 3 HTTP integration tests + 4 fault/crash/corruption/TCP/poison-clock tests passing**, zero clippy warnings, zero runtime dependencies.
-
-## Next (`v3.0.0`)
-
-Deterministic Flight Recorder with A/B policy replay across 6 incident scenarios (`steady-prod`, `ntp-poison-clock`, `straggler-partition`, `combinatorial-cardinality-bomb`, `burst-backpressure`, `noisy-tenant-storm`), SSE live stream, React 19 / TypeScript / Tailwind 5-view operator console (Overview, Watermark & Poison-Clock Radar, Cardinality Attribution Lab, Gorilla vs Chimp Bit-X-Ray, Flight Recorder A/B Diff), 2x Retina screenshots, and live Render deployment.
+Verified: **28 unit tests + 3 HTTP integration tests + 4 fault/crash/corruption/TCP/poison-clock tests passing**, zero clippy warnings, zero runtime Rust dependencies, and `0` vulnerabilities from `npm audit`.
 
 ## License
 

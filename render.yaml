@@ -8,15 +8,27 @@ services:
     envVars:
       - key: WATCHDOG_HTTP_ADDR
         value: 0.0.0.0:8080
+      - key: WATCHDOG_STATIC_DIR
+        value: /app/web/dist
       - key: WATCHDOG_DEMO_MODE
         value: "true"
+      - key: WATCHDOG_LATE_POLICY
+        value: retract_and_emit
       - key: WATCHDOG_ALLOWED_LATENESS_MS
         value: "2500"
       - key: WATCHDOG_WINDOW_MS
         value: "10000"
       - key: WATCHDOG_GRACE_MS
         value: "5000"
-      - key: WATCHDOG_LATE_POLICY
-        value: side_output
+      - key: WATCHDOG_POISON_CLOCK_MS
+        value: "15000"
+      - key: WATCHDOG_IDLE_SOURCE_MS
+        value: "10000"
+      - key: WATCHDOG_METRIC_BUDGET
+        value: "120"
+      - key: WATCHDOG_TENANT_BUDGET
+        value: "150"
+      - key: WATCHDOG_CHUNK_CAPACITY
+        value: "64"
       - key: WATCHDOG_MAX_SERIES
         value: "20000"

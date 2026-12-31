@@ -24,7 +24,7 @@ jobs:
         run: cargo fmt --check
       - name: Clippy strict check
         run: cargo clippy --all-targets -- -D warnings
-      - name: Run unit and integration tests
+      - name: Run unit, integration, and fault tests
         run: cargo test --locked
       - name: Verify codec CLI invariants
         run: cargo run --release --locked --bin watchdog-cli -- verify-codec
@@ -32,3 +32,21 @@ jobs:
         run: |
           cargo install cargo-audit --locked
           cargo audit
+
+  web:
+    name: Console Typecheck, Build & Audit
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run build
+      - run: npm audit --audit-level=moderate
